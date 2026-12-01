@@ -137,7 +137,7 @@ You can also send/reply to a ZIP backup with `/restore`, or use `/restore gist`.
 
 ### Self-update
 
-Self-update is off by default. It replaces this script with a downloaded version only when `SELF_UPDATE` is enabled or an admin requests `/update`. For safety, set `SELF_UPDATE_SHA256` to the trusted, exact 64-character SHA-256 digest of the script that the URL will return. A mismatch or missing digest prevents replacement. `SELF_UPDATE_URL` defaults to the upstream raw script URL and must use HTTPS. Update the digest whenever the trusted source changes.
+Self-update is off by default (`SELF_UPDATE=0`). It replaces this script with a downloaded version only when `SELF_UPDATE` is enabled or an admin requests `/update`. `SELF_UPDATE_SHA256` is optional: when set, it must be the trusted, exact 64-character SHA-256 digest of the script and a mismatch prevents replacement; when blank, the bot still requires an HTTPS URL and a script that passes its content and syntax checks, but skips digest verification. `SELF_UPDATE_URL` defaults to `https://raw.githubusercontent.com/infinity6901/tg-universal-image-bot/main/universal_danbooru_bot.py`.
 
 ## Command-line options
 
@@ -198,13 +198,13 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 - **Admin commands do nothing:** configure the correct numeric `ADMIN_USER_ID`, run with `--loop`, and DM the bot in a private chat.
 - **Schedule times are wrong:** check `TZ` and confirm the host has timezone data. `WALLPAPER_HOUR` and `BIRTHDAY_HOUR` accept local clock formats.
 - **Gist restore fails:** confirm Gist ID, filename, token permissions, and that the Gist contains a backup created by this bot.
-- **Self-update is skipped:** check logs and ensure the downloaded script exactly matches the configured `SELF_UPDATE_SHA256` digest.
+- **Self-update is skipped:** check logs for URL, download, content, or configured digest validation errors.
 
 ## Security notes
 
 - Never commit `.env`, Telegram bot tokens, or GitHub tokens. `.env.example` contains placeholders only.
 - Only give `ADMIN_USER_ID` access to trusted people. Admins can publish, modify live configuration, and restore saved state.
-- Self-update is code execution by design; the SHA-256 value must come from a trusted release channel and be updated deliberately.
+- Self-update is code execution by design. A configured SHA-256 pin verifies the exact script; leaving it blank skips that integrity check.
 - A Gist backup may contain bot history, configuration overrides, chat identifiers, and queue records. Keep the Gist private and protect its token.
 - Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
 
