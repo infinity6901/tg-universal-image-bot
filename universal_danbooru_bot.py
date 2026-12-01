@@ -95,8 +95,8 @@ Setup
      SELF_UPDATE=0                # 1 = on start (and every SELF_UPDATE_HOURS) download the newest script
                                   # from GitHub, replace this file and restart. For hosts without git.
      SELF_UPDATE_HOURS=6          # how often --loop re-checks for a new version (0 = only at start)
-      SELF_UPDATE_URL=             # default: the main branch of infinity6901/tg-image-bot (raw file)
-      SELF_UPDATE_SHA256=          # required trusted SHA-256 digest of the exact downloaded script
+     SELF_UPDATE_URL=             # default: raw script on infinity6901/tg-universal-image-bot main
+     SELF_UPDATE_SHA256=          # optional SHA-256 pin; blank disables digest verification
      ADMIN_USER_ID=               # your numeric Telegram user id (or comma list) to enable the interactive
                                   # admin DM dashboard (/start, /status, /post, /pause, /set, /fav, /logs, /update)
      BACKUP_GIST_ID=              # optional private GitHub Gist ID for automatic backup + auto-restore on wipe
@@ -3784,15 +3784,15 @@ def _env_on(name: str) -> bool:
 def self_update() -> str:
     """Download the newest script and replace this file. Returns 'updated', 'current' or 'failed'.
 
-    The download must match the configured SHA-256 pin, look like this script, and compile.
+    When configured, the download must match the SHA-256 pin. It must also look like this script and compile.
     The old file is kept as <name>.py.bak, and any problem leaves the current version in place.
     """
     url = (os.environ.get("SELF_UPDATE_URL") or SELF_UPDATE_URL_DEFAULT).strip()
     expected_sha256 = (os.environ.get("SELF_UPDATE_SHA256") or "").strip().lower()
     me = Path(__file__).resolve()
     try:
-        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
-            raise ValueError("SELF_UPDATE_SHA256 must be set to the trusted script's 64-character SHA-256")
+        if expected_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+            raise ValueError("SELF_UPDATE_SHA256 must be a 64-character hexadecimal SHA-256")
         parsed_url = urllib.parse.urlsplit(url)
         if parsed_url.scheme != "https" or not parsed_url.hostname or parsed_url.username or parsed_url.password:
             raise ValueError("self-update URL must be an HTTPS URL without embedded credentials")
@@ -3801,7 +3801,7 @@ def self_update() -> str:
             raw = r.read(5 * 1024 * 1024 + 1)
         if len(raw) > 5 * 1024 * 1024:
             raise ValueError("download is unexpectedly large")
-        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256):
+        if expected_sha256 and not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected_sha256):
             raise ValueError("download SHA-256 does not match SELF_UPDATE_SHA256")
         text = raw.decode("utf-8").replace("\r\n", "\n")
         if "def main(" not in text or "danbooru-tg-bot" not in text:
