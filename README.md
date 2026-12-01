@@ -1,0 +1,216 @@
+# Universal Danbooru Telegram Bot
+
+A single-file Python bot that discovers images from Danbooru and publishes them to a Telegram chat or channel. It can run as a one-shot job or as a long-running scheduler, and it supports character rosters, arbitrary tag themes, content profiles, manual approval, wallpaper drops, birthday posts, HoYoLAB official posts, backups, and an admin dashboard.
+
+The project is `universal_danbooru_bot.py`. It uses only the Python standard library; there is no `pip install` step and no database server. The minimum supported version is Python 3.8.
+
+> **Content and licensing:** Danbooru is a third-party site, and its posts can have different ratings and creator restrictions. Choose rating filters carefully, respect the artists’ terms, and ensure your Telegram destination and audience are appropriate. The bot does not grant rights to repost images.
+
+## Features
+
+- Pulls random, filtered Danbooru posts and avoids posts already recorded in local history.
+- Supports Genshin defaults, auto-discovered series rosters, custom character tags, and general search tag themes.
+- Builds Telegram albums of up to 10 images, or sends individual documents.
+- Filters by rating, score, required/excluded tags, aspect ratio, size, and optionally character exclusivity.
+- Supports weighted favorite characters, gender selection, and custom gender overrides.
+- Offers persistent named profiles and scheduled posting slots with quiet hours, missed-slot policies, and daily limits.
+- Can require manual admin approval before publishing.
+- Can schedule PC/mobile wallpaper drops, character birthdays, channel hashtag indexes, and HoYoLAB official content.
+- Includes a Telegram admin DM dashboard, durable retry queues, delivery uncertainty tracking, data backups, and restore options.
+- Streams media to keep memory usage modest. The bot stores history, settings, queues, and caches in `data/`.
+
+## Requirements
+
+- Python 3.8 or newer.
+- A Telegram bot token from [@BotFather](https://t.me/BotFather).
+- A Telegram destination: a private chat, group, or channel. For a channel, add the bot as an administrator with permission to post messages.
+- Network access to Telegram and Danbooru. HoYoLAB and GitHub are only needed for those optional features.
+
+The script is self-contained. It does not need `requirements.txt`.
+
+## Quick start
+
+1. Clone or download this repository.
+2. Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+3. Set a content source. For example, leave `BOT_PRESET=auto` and set `SERIES_TAGS=genshin_impact`, or provide `SEARCH_TAGS=scenery, sky, architecture`.
+4. Start with a dry run to check configuration and media selection:
+
+   ```shell
+   python universal_danbooru_bot.py --dry-run
+   ```
+
+5. Send a real one-time batch:
+
+   ```shell
+   python universal_danbooru_bot.py --once
+   ```
+
+6. Run continuously:
+
+   ```shell
+   python universal_danbooru_bot.py --loop
+   ```
+
+The script loads `.env` from the same directory as the Python file. Existing process environment variables normally take precedence. `TZ` is the exception: a `TZ` value in `.env` overrides an injected environment value because some hosting providers set `TZ=UTC` automatically.
+
+## Telegram setup
+
+1. Use BotFather to create a bot and copy its token.
+2. For a private chat, open the bot and send it a message before using your numeric Telegram user ID as `TELEGRAM_CHAT_ID`.
+3. For a channel, add the bot as an administrator and grant **Post messages**. Use the channel's `@username` or numeric `-100…` chat ID.
+4. To enable the admin dashboard, set `ADMIN_USER_ID` to your numeric Telegram user ID. Admin commands and buttons are accepted only from those IDs in private chats.
+
+Keep `.env` private. It contains the bot token and may contain a GitHub token. The included `.gitignore` excludes `.env` and runtime files.
+
+## Content modes
+
+`BOT_PRESET=auto` selects a mode from the settings you provide:
+
+| Mode | What it does |
+| --- | --- |
+| `auto` | Uses tag search if `SEARCH_TAGS` is set; otherwise series discovery if `SERIES_TAGS` is set; otherwise a character roster if `CHARACTERS` or `CHARACTER_TAGS` is set; otherwise uses the built-in broad roster. |
+| `series` | Uses `SERIES_TAGS` and discovers character tags from the series. |
+| `characters` | Uses the character roster, which can be restricted with `CHARACTERS`. |
+| `tags` | Searches `SEARCH_TAGS`, or falls back to series tags / a simple gender query when no search tags are set. |
+| `all` | Broad character/tag behavior; with `auto`, the default falls back to the built-in character collection. |
+| `genshin` | Enables the built-in Genshin roster and defaults Genshin birthday and HoYoLAB features on. |
+
+`SERIES_TAGS` uses Danbooru copyright tags such as `honkai:_star_rail`. Separate multiple entries with commas, semicolons, or newlines. `SEARCH_TAGS` uses Danbooru search tags such as `landscape`, `sky`, or `architecture`.
+
+`CHARACTERS` is a comma-separated roster restriction. `CHARACTER_TAGS` adds or overrides Danbooru tags using `display name=tag1|tag2; another name=tag`. Aliases merge with built-in aliases for known characters. Use Danbooru tag syntax with underscores and parenthetical series names where needed.
+
+## Sending and selection behavior
+
+- `SEND_AS=photo` sends Telegram photos; `SEND_AS=document` sends the original file as a document. Photo uploads are capped at Telegram's 10 MB photo limit even if `MAX_MB` is higher.
+- `RATING` accepts `g`, `s`, `q`, `e`, comma-separated combinations, or `any`. The default is `g`.
+- `REQUIRE_TAGS` requires every listed tag. Prefix a tag with `-` to exclude it. `EXCLUDE_TAGS` adds exclusions; use `none` to disable its defaults.
+- `MIN_ASPECT` and `MAX_ASPECT` filter width divided by height.
+- `MIN_SCORE` and `MIN_POSTS` set score and roster discovery thresholds.
+- `SCORE_WEIGHT` controls how strongly high-scoring candidates are favored; `0` samples candidates evenly.
+- `STRICT_CHARACTER=1` rejects posts tagged with additional characters.
+- `FAVORITES` uses comma-separated names with optional weights, such as `furina=3, xiao=1`. Favorites are a boost, not a restriction.
+- `GENDER=random` chooses one gender for an entire batch; `female`, `male`, or `any` control selection directly. Use `GENDER_OVERRIDES` to correct guesses.
+
+The bot tracks sent post IDs and MD5 hashes in `data/history.json`, preventing repeat posts while the history is retained. `MAX_HISTORY` controls its capacity.
+
+## Scheduling
+
+`--once` posts one batch and exits. External schedulers (cron, a hosting panel, or GitHub Actions) decide how often it runs. `--loop` runs continuously at `INTERVAL_MINUTES` intervals. `RUN_MODE=loop` makes a no-argument launch behave like `--loop`.
+
+For explicit local-time posting slots, set `SCHEDULE_SLOTS`, for example:
+
+```dotenv
+SCHEDULE_SLOTS=08:00=genshin:5,13:00=characters:3,21:30=landscapes:2
+```
+
+Each entry is `HH:MM=profile:count`. Profile and count are optional; the profile defaults to `genshin` and count falls back to the configured batch count. `MISSED_SLOT_POLICY` controls how overdue slots are handled: `skip`, `latest`, or `catchup`.
+
+Set `QUIET_HOURS=23:30-07:00` to pause scheduled publishing overnight; ranges can cross midnight. Set `DAILY_POST_LIMIT` to cap normal published posts per local day (`0` means unlimited). `TZ` controls local scheduling and log time when the platform supports the requested timezone, for example `Asia/Kolkata`.
+
+## Optional features
+
+### Admin dashboard and manual approval
+
+Set `ADMIN_USER_ID` to enable private admin commands and dashboard buttons. `APPROVAL_MODE=manual` sends candidate previews to the admin for approval before publication. Admin ID values may be separated with commas or whitespace.
+
+Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`, `/wallpaper`, `/official`, `/index`, `/pause`, `/resume`, `/queue`, `/retry`, `/config`, `/profiles`, `/setprofile`, `/set`, `/fav`, `/char`, `/ban`, `/backup`, `/restore`, and `/update`. The exact command list is also shown by `/help` in Telegram. Destructive operations use confirmation buttons.
+
+### Wallpapers and birthdays
+
+`WALLPAPER_PER_DAY=0` disables scheduled wallpaper drops. `WALLPAPER_HOUR` accepts `9`, `09:30`, `6:30 am`, or `18:45`; multiple daily drops are spaced through the day. `WALLPAPER_TYPE` chooses `pc` or `mobile`. `WALLPAPER_SEND=both` sends a preview and then the original file; `document` sends only the original. `WALLPAPER_MAX_MB` and `WALLPAPER_MIN_PX` filter candidates.
+
+`BIRTHDAYS=1` enables birthday spotlights for the configured roster. Defaults vary: birthdays default on for the Genshin preset or when `CUSTOM_BIRTHDAYS` is set, otherwise off. `CUSTOM_BIRTHDAYS` uses `name=MM-DD; another=MM-DD`. `BIRTHDAY_MESSAGE` supports `{name}` and `{date}`. `BIRTHDAY_IMAGES` controls spotlight size.
+
+### HoYoLAB official content
+
+For the Genshin preset, `HOYOLAB_OFFICIAL` defaults on; for other presets it defaults off. Set it to `1` to enable checks. Individual switches control birthdays, monthly calendars, special art, and official wallpaper series. `HOYOLAB_UID` selects the official account and `HOYOLAB_INTERVAL_MINUTES` controls polling in loop mode.
+
+### Channel index
+
+`INDEX_POSTS=1` maintains Female, Male, and Other hashtag index posts. Set `INDEX_MESSAGE_IDS` to the existing Telegram message IDs to edit after a redeploy. `INDEX_PIN=1` pins the first index post when it creates one. The bot needs the appropriate channel permissions.
+
+### Backup and restore
+
+The bot can create a ZIP backup from `/backup`, send it to the admin, and optionally sync a snapshot to a private GitHub Gist. Configure `BACKUP_GIST_ID`, `GITHUB_TOKEN` (with Gist access), and optionally `BACKUP_GIST_FILE`. `BACKUP_INTERVAL_HOURS=0` disables scheduled Gist backups. A fresh host can automatically restore from the configured Gist when its history file is missing.
+
+You can also send/reply to a ZIP backup with `/restore`, or use `/restore gist`. ZIP restore accepts only the bot's recognized JSON data files and enforces decompression limits. Restoring replaces local state and restarts the bot.
+
+### Self-update
+
+Self-update is off by default. It replaces this script with a downloaded version only when `SELF_UPDATE` is enabled or an admin requests `/update`. For safety, set `SELF_UPDATE_SHA256` to the trusted, exact 64-character SHA-256 digest of the script that the URL will return. A mismatch or missing digest prevents replacement. `SELF_UPDATE_URL` defaults to the upstream raw script URL and must use HTTPS. Update the digest whenever the trusted source changes.
+
+## Command-line options
+
+```text
+python universal_danbooru_bot.py --check
+python universal_danbooru_bot.py --dry-run
+python universal_danbooru_bot.py --once
+python universal_danbooru_bot.py --loop
+python universal_danbooru_bot.py --wallpaper pc
+python universal_danbooru_bot.py --wallpaper mobile
+python universal_danbooru_bot.py --birthday "Furina"
+python universal_danbooru_bot.py --post-index
+python universal_danbooru_bot.py --check-official
+```
+
+`--check` verifies Telegram and Danbooru access. `--dry-run` picks and downloads candidates without sending or recording them. `--wallpaper`, `--birthday`, `--post-index`, and `--check-official` run their named task and exit. These options are mutually exclusive.
+
+## Configuration reference
+
+Every environment variable read by the script is listed and commented in [`.env.example`](.env.example). Copy it to `.env` and edit the values. Empty values normally use the documented defaults.
+
+Commonly changed variables:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | — | Required BotFather token. |
+| `TELEGRAM_CHAT_ID` | — | Required destination chat, group, or channel. |
+| `BOT_PRESET` | `auto` | Selects content discovery behavior. |
+| `SERIES_TAGS` / `SEARCH_TAGS` | empty | Choose series discovery or direct tag search. |
+| `IMAGES_PER_RUN` | `5` | Images per ordinary batch (1–10). |
+| `INTERVAL_MINUTES` | `60` | Delay between `--loop` batches. |
+| `DATA_DIR` | Script directory + `data/` | Persistent runtime data directory. |
+| `ADMIN_USER_ID` | empty | Enables the private admin dashboard for these user IDs. |
+| `APPROVAL_MODE` | `auto` | Use `manual` to require admin approval. |
+| `SCHEDULE_SLOTS` | empty | Optional daily profile/count schedule. |
+| `QUIET_HOURS` | empty | Optional local-time posting pause. |
+| `DAILY_POST_LIMIT` | `0` | Local-day publish cap; zero is unlimited. |
+
+## Runtime data and deployment
+
+Keep `DATA_DIR` on a persistent disk/volume for hosted deployments. It stores history, the character cache, state overrides, profiles, queues, analytics, approvals, and schedule progress. If this directory is ephemeral, redeploys can lose state and allow previously sent posts to be selected again. The optional Gist backup can restore much of this state.
+
+`PORT` optionally starts a small HTTP health endpoint on `0.0.0.0` for hosts that require a listening port. The endpoint reports process health; it is not an authenticated administration API.
+
+For a simple container or host start command, use:
+
+```shell
+python universal_danbooru_bot.py --loop
+```
+
+If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the script without arguments. For a scheduled job, use `python universal_danbooru_bot.py --once`.
+
+## Troubleshooting
+
+- **Missing token or chat ID:** set both required Telegram variables and confirm the bot can access the destination.
+- **403 from Telegram:** confirm the bot is a channel admin and has posting permission, or start a private chat with the bot first.
+- **No candidates:** loosen `MIN_SCORE`, `MIN_POSTS`, aspect bounds, required tags, or exclusions; check Danbooru availability with `--check`.
+- **Admin commands do nothing:** configure the correct numeric `ADMIN_USER_ID`, run with `--loop`, and DM the bot in a private chat.
+- **Schedule times are wrong:** check `TZ` and confirm the host has timezone data. `WALLPAPER_HOUR` and `BIRTHDAY_HOUR` accept local clock formats.
+- **Gist restore fails:** confirm Gist ID, filename, token permissions, and that the Gist contains a backup created by this bot.
+- **Self-update is skipped:** check logs and ensure the downloaded script exactly matches the configured `SELF_UPDATE_SHA256` digest.
+
+## Security notes
+
+- Never commit `.env`, Telegram bot tokens, or GitHub tokens. `.env.example` contains placeholders only.
+- Only give `ADMIN_USER_ID` access to trusted people. Admins can publish, modify live configuration, and restore saved state.
+- Self-update is code execution by design; the SHA-256 value must come from a trusted release channel and be updated deliberately.
+- A Gist backup may contain bot history, configuration overrides, chat identifiers, and queue records. Keep the Gist private and protect its token.
+- Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
+
+## Repository contents
+
+- `universal_danbooru_bot.py` — the bot implementation.
+- `.env.example` — full configuration template with defaults and explanations.
+- `.gitignore` — excludes secrets, runtime state, and temporary files.
+
