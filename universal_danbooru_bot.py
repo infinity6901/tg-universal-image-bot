@@ -1129,6 +1129,15 @@ class History:
                 self._append_pair(post_id, md5)
             self._save()                                  # one disk write for the whole album
 
+    def remove(self, post_id: int) -> bool:
+        with self._lock:
+            if post_id not in self.ids:
+                return False
+            self.ids.discard(post_id)
+            self._id_order = deque(i for i in self._id_order if i != post_id)
+            self._save()
+            return True
+
     def _save(self) -> None:
         _atomic_write_json(self.path, {"ids": list(self._id_order), "md5": list(self._md5_order)})
 
@@ -2190,7 +2199,9 @@ def discover_series_characters(cfg: Config) -> Dict[str, List[str]]:
             log(f"[WARN] series character discovery failed for '{series}': {exc}")
     if skipped_cross:
         log(f"[INFO] series discovery ignored {skipped_cross} crossover post(s) with other franchises")
-    counts = {t: n for t, n in counts.items() if n >= 2}          # one-off appearances are usually noise
+    filtered = {t: n for t, n in counts.items() if n >= 2}        # one-off appearances are usually noise
+    if filtered:
+        counts = filtered
     ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:cfg.discover_max_chars]
     groups: Dict[str, List[str]] = {}
     for tag, _ in ranked:
@@ -2401,7 +2412,14 @@ def pick_run_gender(cfg: Config, chars: Dict[str, dict], state: Optional[State] 
     """Decide the gender for this whole batch so an album never mixes male and female."""
     if cfg.gender == "any":
         return "any"
-    counts = {g: sum(1 for v in chars.values() if v["gender"] == g) for g in ("female", "male")}
+    def _is_pure_mascot(v: dict) -> bool:
+        ts = v.get("tags") or []
+        return bool(cfg.mascots and ts and all(is_mascot_tag(cfg, t) for t in ts))
+
+    counts = {
+        g: sum(1 for v in chars.values() if v["gender"] == g and not _is_pure_mascot(v))
+        for g in ("female", "male")
+    }
     if cfg.gender in ("female", "male"):
         if counts[cfg.gender] < cfg.count:
             log(f"[WARN] GENDER={cfg.gender} only has {counts[cfg.gender]} character(s) (< {cfg.count}); keeping {cfg.gender} only")
@@ -2698,7 +2716,8 @@ def series_enforced(cfg: Config) -> bool:
 
 def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
                        own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
-                       state: Optional[State] = None, series_check: bool = False) -> bool:
+                       state: Optional[State] = None, series_check: bool = False,
+                       batch_gender: str = "", used_tags: Optional[Set[str]] = None) -> bool:
     pid = int(post.get("id") or 0)
     md5 = str(post.get("md5") or "").strip().lower()
     if not pid or pid in claimed or hist.seen(pid, md5):
@@ -2725,11 +2744,17 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         copyrights = set(str(post.get("tag_string_copyright") or "").lower().split())
         if not copyrights & set(cfg.series_tags):
             return False                                  # a character from another franchise
-    if cfg.mascots and own_tags:
+    if cfg.mascots and own_tags and all(is_mascot_tag(cfg, t) for t in own_tags):
         post_chars = set(str(post.get("tag_string_character") or "").lower().split())
         non_mascots = {c for c in post_chars if not is_mascot_tag(cfg, c)}
-        if all(is_mascot_tag(cfg, t) for t in own_tags) and len(non_mascots) > 1:
+        if len(non_mascots) > 1:
             return False        # found via a mascot, but several real characters share it: can't tell who it is of
+        if used_tags and (non_mascots & used_tags):
+            return False        # real character already used in this batch
+        if batch_gender == "female" and ("1girl" not in tags or "1boy" in tags):
+            return False        # keep male/non-female mascot posts out of female batches
+        if batch_gender == "male" and ("1boy" not in tags or "1girl" in tags):
+            return False        # keep female/non-male mascot posts out of male batches
     if cfg.strict_char and own_tags:
         chars_in_post = set(str(post.get("tag_string_character") or "").lower().split())
         extra = {c for c in chars_in_post - own_tags if not is_mascot_tag(cfg, c)}
@@ -2908,11 +2933,12 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                tmp_root: Path, label: str, tag: str = "",
                own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                recent_artists: Optional[Set[str]] = None,
-               state: Optional[State] = None, series_check: bool = False) -> Optional[Picked]:
+               state: Optional[State] = None, series_check: bool = False,
+               batch_gender: str = "", used_tags: Optional[Set[str]] = None) -> Optional[Picked]:
     pref_artists = pfilters.get("preferred_artists") if pfilters else None
     for post in order_posts(cfg, posts, recent_artists=recent_artists, preferred_artists=pref_artists):
         if not post_is_acceptable(cfg, hist, claimed, post, own_tags, pfilters=pfilters, state=state,
-                                  series_check=series_check):
+                                  series_check=series_check, batch_gender=batch_gender, used_tags=used_tags):
             continue
         variant = choose_variant(cfg, post, pfilters=pfilters)
         if not variant:
@@ -2984,7 +3010,11 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     if ikind == "series":
                         post_chars = str(item.post.get("tag_string_character") or "").split()
                         if post_chars:
-                            item.char_tag = post_chars[0]
+                            non_mascots = [c for c in post_chars if not is_mascot_tag(cfg, c)]
+                            chosen_c = non_mascots[0] if non_mascots else post_chars[0]
+                            item.tag = chosen_c
+                            item.char_tag = pretty_name(chosen_c)
+                    reattribute_mascot(cfg, item)
                     recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
                     picked.append(item)
                 time.sleep(1)
@@ -3028,11 +3058,15 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 log("[ERROR] no characters available")
                 return 0
             gender = pick_run_gender(cfg, all_chars, state)
-            labels = [l for l, v in all_chars.items() if gender == "any" or v["gender"] == gender]
+            labels = [
+                l for l, v in all_chars.items()
+                if (gender == "any" or (v["gender"] == gender and not (cfg.mascots and v.get("tags") and all(is_mascot_tag(cfg, t) for t in v["tags"]))))
+            ]
             random.shuffle(labels)
             prof_note = f" | profile={prof_name}" if prof_name != "genshin" else ""
             log(f"[INFO] this batch: {gender} characters ({len(labels)} to choose from){prof_note}")
             used: Set[str] = set()
+            used_tags: Set[str] = set()
             attempts = 0
             queue = list(labels)
             favs = resolve_favorites(cfg, all_chars, labels)
@@ -3068,7 +3102,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     item = _pick_from(
                         cfg, hist, claimed, posts, tmp_root, label, tag,
                         set(all_chars[label]["tags"]), pfilters=pfilters, recent_artists=recent_artists, state=state,
-                        series_check=True,
+                        series_check=True, batch_gender=gender, used_tags=used_tags,
                     )
                     time.sleep(1)                         # be polite to Danbooru
                     if item:
@@ -3078,6 +3112,9 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
                     picked.append(item)
                     used.add(label)
+                    used.add(item.char_tag)
+                    used_tags.update(t.lower() for t in all_chars[label]["tags"])
+                    used_tags.add(item.tag.lower())
 
         if not picked:
             log("[WARN] nothing new to send this round")
@@ -3372,6 +3409,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                 used.add(label)
                 log(f"[WALLPAPER] {label} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
                 item = Picked(post, label, dest, ext, tag)
+                reattribute_mascot(cfg, item)
                 item.preview_path = preview
                 picked.append(item)
                 break
@@ -3419,34 +3457,47 @@ def birthday_labels(chars: Dict[str, dict], today_md: str, leap: bool, cfg: Opti
     return out
 
 
-def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Optional[State] = None, kind_label: str = "birthday") -> int:
+def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Optional[State] = None,
+                 kind_label: str = "birthday",
+                 rating_plan: Optional[List[Tuple[List[str], int]]] = None) -> int:
     tmp_root = cfg.data_dir / "tmp_bday"
     shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True, exist_ok=True)
     picked: List[Picked] = []
+    orig_ratings = list(cfg.ratings)
     try:
         claimed: Set[int] = set()
         tags = list(info["tags"])
-        narrow = "solo" if "solo" in cfg.require else ""     # only solo art: far more usable posts per sample
-        for _ in range(14):                                  # random samples until the album is full
-            if len(picked) >= cfg.bday_count or STOP.is_set():
-                break
-            tag = random.choice(tags)
-            try:
-                posts = fetch_random_posts(cfg, tag, narrow)
-            except Exception as exc:
-                log(f"[WARN] {exc}")
-                time.sleep(2)
+        plan = rating_plan if rating_plan else [(list(cfg.ratings), cfg.bday_count)]
+        for seg_ratings, seg_cnt in plan:
+            if STOP.is_set() or seg_cnt <= 0:
                 continue
-            time.sleep(1)
-            ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, set(tags), state=state)]
-            log(f"[INFO] {label} ({tag}): {len(posts)} posts fetched, {len(ok)} pass the filters, "
-                f"{sum(1 for p in ok if choose_variant(cfg, p))} sendable")
-            while len(picked) < cfg.bday_count:
-                item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(tags), state=state)
-                if not item:
+            cfg.ratings = list(seg_ratings)
+            seg_target = len(picked) + seg_cnt
+            # If searching for explicit/questionable (or non-default ratings), let Danbooru filter by rating directly
+            if seg_ratings and any(r in ("q", "e") for r in seg_ratings):
+                narrow = f"rating:{','.join(seg_ratings)}"
+            else:
+                narrow = "solo" if "solo" in cfg.require else ""
+            for _ in range(14):                              # random samples until this segment is full
+                if len(picked) >= seg_target or STOP.is_set():
                     break
-                picked.append(item)
+                tag = random.choice(tags)
+                try:
+                    posts = fetch_random_posts(cfg, tag, narrow)
+                except Exception as exc:
+                    log(f"[WARN] {exc}")
+                    time.sleep(2)
+                    continue
+                time.sleep(1)
+                ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, set(tags), state=state)]
+                log(f"[INFO] {label} ({tag}): {len(posts)} posts fetched, {len(ok)} pass the filters, "
+                    f"{sum(1 for p in ok if choose_variant(cfg, p))} sendable")
+                while len(picked) < seg_target:
+                    item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(tags), state=state)
+                    if not item:
+                        break
+                    picked.append(item)
         if not picked:
             log(f"[WARN] no images for {label}'s {kind_label}")
             return 0
@@ -3466,6 +3517,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
         log(f"[DONE] {kind_label} for {label}: sent {n}/{len(picked)} image(s)")
         return n
     finally:
+        cfg.ratings = orig_ratings
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
@@ -4309,12 +4361,19 @@ ADMIN_MENU_COMMANDS = [
     {"command": "char", "description": "Custom chars: /char [add|del|find] ..."},
     {"command": "logs", "description": "Show recent logs: /logs [count]"},
     {"command": "refreshchars", "description": "Rebuild character/gender cache"},
+    {"command": "dryrun", "description": "Preview what /post would pick without sending"},
+    {"command": "pool", "description": "Inspect/search cached character pool"},
+    {"command": "birthdays", "description": "View or manage custom birthdays"},
+    {"command": "genderfix", "description": "Fix character gender: /genderfix <name> <male|female>"},
+    {"command": "filter", "description": "Add/remove require or exclude tags live"},
+    {"command": "approvals", "description": "List pending manual approvals & uncertain writes"},
     {"command": "ban", "description": "Block Danbooru post: /ban <post_id>"},
+    {"command": "unban", "description": "Unblock Danbooru post: /unban <post_id>"},
     {"command": "backup", "description": "Backup data/ to Gist + Telegram .zip"},
     {"command": "restore", "description": "Restore from Gist or backup .zip"},
     {"command": "update", "description": "Pull latest script & restart now"},
     {"command": "restart", "description": "Restart bot process"},
-    {"command": "help", "description": "Show all admin commands"},
+    {"command": "help", "description": "Interactive detailed command reference"},
 ]
 
 _RATING_WORDS = {
@@ -5097,16 +5156,72 @@ _CONFIG_TABS = [
 ]
 
 
-def _config_keyboard(active: str = "") -> dict:
+def _config_keyboard(cfg: Optional[Config] = None, state: Optional[State] = None, active: str = "") -> dict:
     def _btn(sec: str, label: str) -> dict:
         return {"text": f"{label} ✓" if active == sec else label, "callback_data": f"cfg:{sec}"}
-    return {
-        "inline_keyboard": [
-            [_btn("schedule", "📅 Schedule"), _btn("focus", "🎯 Focus"), _btn("filters", "🔍 Filters")],
-            [_btn("gender", "🎲 Gender"), _btn("wallpaper", "🖼 Wallpaper"), _btn("events", "🎂 Events")],
-            [_btn("system", "🛠 System"), _btn("overrides", "⚡ Live Overrides")],
-        ]
-    }
+
+    rows: List[List[dict]] = []
+    if cfg is not None and state is not None:
+        paused = bool(state.get("paused", False))
+        if active == "schedule":
+            next_send = "document" if cfg.send_as == "photo" else "photo"
+            next_app = "manual" if cfg.approval_mode == "auto" else "auto"
+            rows.append([
+                {"text": f"📦 Send: {cfg.send_as} → {next_send}", "callback_data": f"cset:schedule:send_as:{next_send}"},
+                {"text": f"🧐 Approval: {cfg.approval_mode} → {next_app}", "callback_data": f"cset:schedule:approval_mode:{next_app}"},
+            ])
+            rows.append([
+                {"text": "▶️ Resume Loop" if paused else "⏸ Pause Loop", "callback_data": "cset:schedule:_pause:toggle"},
+                {"text": "⏭ Skip Next Slot", "callback_data": "cset:schedule:_skip:1"},
+            ])
+        elif active == "filters":
+            r_cur = ",".join(cfg.ratings) if cfg.ratings else "any"
+            def _rbtn(rval: str, lbl: str) -> dict:
+                return {"text": f"{lbl} ✓" if r_cur == rval else lbl, "callback_data": f"cset:filters:rating:{rval}"}
+            rows.append([_rbtn("g", "🟢 g"), _rbtn("s", "🟡 s"), _rbtn("q", "🟠 q"), _rbtn("g,s", "g,s"), _rbtn("any", "🌐 any")])
+            sc_down = max(-1000, cfg.min_score - 5)
+            sc_up = cfg.min_score + 5
+            next_ac = "off" if cfg.artist_credit else "on"
+            rows.append([
+                {"text": f"⭐ Score -5 ({sc_down})", "callback_data": f"cset:filters:min_score:{sc_down}"},
+                {"text": f"⭐ Score +5 ({sc_up})", "callback_data": f"cset:filters:min_score:{sc_up}"},
+                {"text": f"🎨 Credit: {'ON' if cfg.artist_credit else 'OFF'}", "callback_data": f"cset:filters:artist_credit:{next_ac}"},
+            ])
+        elif active == "gender":
+            def _gbtn(gval: str, lbl: str) -> dict:
+                return {"text": f"{lbl} ✓" if cfg.gender == gval else lbl, "callback_data": f"cset:gender:gender:{gval}"}
+            rows.append([_gbtn("random", "🎲 Random"), _gbtn("female", "👩 Female"), _gbtn("male", "👨 Male"), _gbtn("any", "🌐 Any")])
+        elif active == "wallpaper":
+            next_wt = "mobile" if cfg.wp_type == "pc" else "pc"
+            next_ws = "document" if cfg.wp_send == "both" else "both"
+            rows.append([
+                {"text": f"🖥 Type: {cfg.wp_type} → {next_wt}", "callback_data": f"cset:wallpaper:wp_type:{next_wt}"},
+                {"text": f"📎 Send: {cfg.wp_send} → {next_ws}", "callback_data": f"cset:wallpaper:wp_send:{next_ws}"},
+            ])
+        elif active == "events":
+            next_bd = "off" if cfg.birthdays else "on"
+            next_hy = "off" if cfg.hoyolab_official else "on"
+            rows.append([
+                {"text": f"🎂 Birthdays: {'ON' if cfg.birthdays else 'OFF'}", "callback_data": f"cset:events:birthdays:{next_bd}"},
+                {"text": f"✨ HoYoLAB: {'ON' if cfg.hoyolab_official else 'OFF'}", "callback_data": f"cset:events:hoyolab_official:{next_hy}"},
+            ])
+        elif active == "system":
+            next_ix = "off" if cfg.index_posts else "on"
+            rows.append([
+                {"text": f"📑 Index: {'ON' if cfg.index_posts else 'OFF'}", "callback_data": f"cset:system:index_posts:{next_ix}"},
+                {"text": "🧹 Rebuild Chars", "callback_data": "act:refreshchars"},
+                {"text": "💾 Backup Now", "callback_data": "act:backup"},
+            ])
+        elif active == "overrides":
+            rows.append([{"text": "♻️ Reset All Live Overrides", "callback_data": "cset:overrides:_reset:ask"}])
+
+    rows.extend([
+        [_btn("schedule", "📅 Schedule"), _btn("focus", "🎯 Focus"), _btn("filters", "🔍 Filters")],
+        [_btn("gender", "🎲 Gender"), _btn("wallpaper", "🖼 Wallpaper"), _btn("events", "🎂 Events")],
+        [_btn("system", "🛠 System"), _btn("overrides", "⚡ Live Overrides")],
+        [{"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}],
+    ])
+    return {"inline_keyboard": rows}
 
 
 def _active_override_keys(state: State) -> Set[str]:
@@ -5114,7 +5229,7 @@ def _active_override_keys(state: State) -> Set[str]:
     keys = set(ov.keys()) if isinstance(ov, dict) else set()
     foc = state.get("focus") or {}
     if isinstance(foc, dict) and foc:
-        for fk in ("bot_preset", "series_tags", "search_tags", "default_hashtags"):
+        for fk in ("bot_preset", "series_tags", "search_tags", "default_hashtags", "items"):
             if fk in foc:
                 keys.add(fk)
     if state.get("active_profile"):
@@ -5143,126 +5258,129 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
 
     ov_keys = _active_override_keys(state)
     def _m(k: str) -> str:
-        return " <i>(live)</i>" if k in ov_keys else ""
+        return " ⚡<i>(live)</i>" if k in ov_keys else ""
     def _b(v: bool) -> str:
         return "ON" if v else "OFF"
     def _e(v: object) -> str:
         return html.escape(str(v))
 
     ratings_txt = ",".join(cfg.ratings) if cfg.ratings else "any"
-    slots_txt = ", ".join(f"{s['time']}={s['profile']}" + (f":{s['count']}" if s['count'] else "") for s in cfg.schedule_slots) if cfg.schedule_slots else "off (interval)"
+    slots_txt = ", ".join(f"{s['time']}={s['profile']}" + (f":{s['count']}" if s['count'] else "") for s in cfg.schedule_slots) if cfg.schedule_slots else "off (using interval)"
     qh_txt = f"{_fmt_clock(cfg.quiet_hours[0])}-{_fmt_clock(cfg.quiet_hours[1])}" if cfg.quiet_hours else "off"
 
     if sec == "schedule":
         lines = [
             "📅 <b>Config · Schedule &amp; Delivery</b>",
             "",
-            f"• <code>interval</code>: <b>{cfg.interval}</b> min{_m('interval')}",
-            f"• <code>count</code>: <b>{cfg.count}</b> /batch{_m('count')}",
-            f"• <code>schedule_slots</code>: <code>{_e(slots_txt)}</code>{_m('schedule_slots')}",
-            f"• <code>quiet_hours</code>: <b>{_e(qh_txt)}</b>{_m('quiet_hours')}",
-            f"• <code>daily_limit</code>: <b>{cfg.daily_limit or 'unlimited'}</b>{_m('daily_limit')}",
-            f"• <code>missed_slot_policy</code>: <b>{_e(cfg.missed_slot_policy)}</b>{_m('missed_slot_policy')}",
-            f"• <code>send_as</code>: <b>{_e(cfg.send_as)}</b>{_m('send_as')} · <code>max_mb</code>: <b>{cfg.max_bytes / 1048576:g} MB</b>{_m('max_mb')}",
-            f"• <code>approval_mode</code>: <b>{_e(cfg.approval_mode)}</b>{_m('approval_mode')}",
-            f"• <code>chat_id</code>: <code>{_e(cfg.chat_id)}</code>{_m('chat_id')}",
-            f"• <code>max_history</code>: <b>{cfg.max_history:,}</b>{_m('max_history')}",
+            f"• <code>interval</code> (<code>INTERVAL_MINUTES</code>): <b>{cfg.interval}</b> min{_m('interval')} — <i>1..1440</i>",
+            f"• <code>count</code> (<code>IMAGES_PER_RUN</code>): <b>{cfg.count}</b> /batch{_m('count')} — <i>1..10</i>",
+            f"• <code>schedule_slots</code> (<code>SCHEDULE_SLOTS</code>): <code>{_e(slots_txt)}</code>{_m('schedule_slots')}",
+            f"• <code>quiet_hours</code> (<code>QUIET_HOURS</code>): <b>{_e(qh_txt)}</b>{_m('quiet_hours')} — <i>HH:MM-HH:MM or none</i>",
+            f"• <code>daily_limit</code> (<code>DAILY_POST_LIMIT</code>): <b>{cfg.daily_limit or 'unlimited'}</b>{_m('daily_limit')} — <i>0..500 (0=off)</i>",
+            f"• <code>missed_slot_policy</code>: <b>{_e(cfg.missed_slot_policy)}</b>{_m('missed_slot_policy')} — <i>skip | latest | catchup</i>",
+            f"• <code>send_as</code> (<code>SEND_AS</code>): <b>{_e(cfg.send_as)}</b>{_m('send_as')} · <code>max_mb</code> (<code>MAX_MB</code>): <b>{cfg.max_bytes / 1048576:g} MB</b>{_m('max_mb')}",
+            f"• <code>approval_mode</code>: <b>{_e(cfg.approval_mode)}</b>{_m('approval_mode')} — <i>auto | manual (DM preview)</i>",
+            f"• <code>chat_id</code> (<code>TELEGRAM_CHAT_ID</code>): <code>{_e(cfg.chat_id)}</code>{_m('chat_id')}",
+            f"• <code>max_history</code> (<code>MAX_HISTORY</code>): <b>{cfg.max_history:,}</b>{_m('max_history')} — <i>1000..500000</i>",
             "",
-            "Example: <code>/set quiet_hours 23:00-07:00</code> · <code>/unset quiet_hours</code>",
+            "<b>Commands:</b> <code>/set interval 120</code> · <code>/set schedule_slots 08:00=default:5,20:00=highres:3</code> · <code>/unset quiet_hours</code>",
         ]
     elif sec == "focus":
         st_txt = ", ".join(cfg.series_tags) if cfg.series_tags else "(none)"
         qt_txt = ", ".join(cfg.search_tags) if cfg.search_tags else "(none)"
-        ch_txt = ", ".join(cfg.only_chars[:8]) + ("..." if len(cfg.only_chars) > 8 else "") if cfg.only_chars else "(all)"
+        ch_txt = ", ".join(cfg.only_chars[:10]) + ("..." if len(cfg.only_chars) > 10 else "") if cfg.only_chars else "(all)"
+        mix_txt = ", ".join(f"{it['kind']}:{it['value']}({it['weight']:g})" for it in cfg.focus_items) if cfg.focus_items else "(single focus)"
         lines = [
             "🎯 <b>Config · Focus &amp; Discovery</b>",
             "",
-            f"• <code>bot_preset</code>: <b>{_e(cfg.bot_preset)}</b>{_m('bot_preset')}",
-            f"• <code>series_tags</code>: <code>{_e(st_txt)}</code>{_m('series_tags')}",
-            f"• <code>search_tags</code>: <code>{_e(qt_txt)}</code>{_m('search_tags')}",
-            f"• <code>default_hashtags</code>: <code>{_e(cfg.default_hashtags or '(none)')}</code>{_m('default_hashtags')}",
-            f"• <code>extra_hashtags</code>: <code>{_e(cfg.hashtags or '(none)')}</code>{_m('extra_hashtags')}",
-            f"• <code>active_profile</code>: <b>{_e(cfg.active_profile)}</b>{_m('active_profile')}",
-            f"• <code>discover_max_chars</code>: <b>{cfg.discover_max_chars}</b>{_m('discover_max_chars')}",
-            f"• <code>characters</code>: <code>{_e(ch_txt)}</code>{_m('characters')}",
-            f"• <code>strict_char</code>: <b>{_b(cfg.strict_char)}</b>{_m('strict_char')}",
-            f"• <code>mascots</code>: <code>{_e(', '.join(cfg.mascots) if cfg.mascots else '(none)')}</code>{_m('mascots')}",
-            f"• <code>character_tags</code>: <b>{'set' if cfg.base_alias_text.strip() else '(none)'}</b>{_m('character_tags')}",
+            f"• <code>bot_preset</code> (<code>BOT_PRESET</code>): <b>{_e(cfg.bot_preset)}</b>{_m('bot_preset')} — <i>genshin | series | tags | all | characters</i>",
+            f"• <b>Weighted mix</b>: <code>{_e(mix_txt)}</code>",
+            f"• <code>series_tags</code> (<code>SERIES_TAGS</code>): <code>{_e(st_txt)}</code>{_m('series_tags')}",
+            f"• <code>search_tags</code> (<code>SEARCH_TAGS</code>): <code>{_e(qt_txt)}</code>{_m('search_tags')}",
+            f"• <code>default_hashtags</code> (<code>DEFAULT_HASHTAGS</code>): <code>{_e(cfg.default_hashtags or '(none)')}</code>{_m('default_hashtags')}",
+            f"• <code>extra_hashtags</code> (<code>EXTRA_HASHTAGS</code>): <code>{_e(cfg.hashtags or '(none)')}</code>{_m('extra_hashtags')}",
+            f"• <code>active_profile</code> (<code>ACTIVE_PROFILE</code>): <b>{_e(cfg.active_profile)}</b>{_m('active_profile')}",
+            f"• <code>discover_max_chars</code>: <b>{cfg.discover_max_chars}</b>{_m('discover_max_chars')} — <i>5..300</i>",
+            f"• <code>characters</code> (<code>CHARACTERS</code>): <code>{_e(ch_txt)}</code>{_m('characters')}",
+            f"• <code>strict_char</code> (<code>STRICT_CHARACTER</code>): <b>{_b(cfg.strict_char)}</b>{_m('strict_char')} — <i>solo character only</i>",
+            f"• <code>mascots</code> (<code>MASCOT_TAGS</code>): <code>{_e(', '.join(cfg.mascots) if cfg.mascots else '(none)')}</code>{_m('mascots')}",
+            f"• <code>character_tags</code> (<code>CHARACTER_TAGS</code>): <b>{'set' if cfg.base_alias_text.strip() else '(none)'}</b>{_m('character_tags')}",
             "",
-            "Quick switch: <code>/focus series honkai:_star_rail</code> · <code>/set extra_hashtags #anime</code>",
+            "<b>Commands:</b> <code>/focus</code> · <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code> · <code>/tag &lt;query&gt;</code>",
         ]
     elif sec == "filters":
         req_txt = ", ".join(sorted(cfg.require)) if cfg.require else "(none)"
-        exc_txt = ", ".join(sorted(cfg.exclude)[:10]) + ("..." if len(cfg.exclude) > 10 else "") if cfg.exclude else "(none)"
+        exc_txt = ", ".join(sorted(cfg.exclude)[:12]) + (f"... (+{len(cfg.exclude) - 12})" if len(cfg.exclude) > 12 else "") if cfg.exclude else "(none)"
         lines = [
             "🔍 <b>Config · Filters &amp; Quality</b>",
             "",
-            f"• <code>rating</code>: <b>{_e(ratings_txt)}</b>{_m('rating')}",
-            f"• <code>min_score</code>: <b>{cfg.min_score}</b>{_m('min_score')} · <code>min_posts</code>: <b>{cfg.min_posts}</b>{_m('min_posts')}",
-            f"• <code>require_tags</code>: <code>{_e(req_txt)}</code>{_m('require_tags')}",
-            f"• <code>exclude_tags</code>: <code>{_e(exc_txt)}</code>{_m('exclude_tags')}",
-            f"• <code>min_aspect</code> / <code>max_aspect</code>: <b>{cfg.min_aspect:g}–{cfg.max_aspect:g}</b>{_m('min_aspect')}{_m('max_aspect')}",
-            f"• <code>score_weight</code>: <b>{cfg.score_power:g}</b>{_m('score_weight')}",
-            f"• <code>artist_credit</code>: <b>{_b(cfg.artist_credit)}</b>{_m('artist_credit')}",
+            f"• <code>rating</code> (<code>RATING</code>): <b>{_e(ratings_txt)}</b>{_m('rating')} — <i>g, s, q, e (comma list) or any</i>",
+            f"• <code>min_score</code> (<code>MIN_SCORE</code>): <b>{cfg.min_score}</b>{_m('min_score')} · <code>min_posts</code> (<code>MIN_POSTS</code>): <b>{cfg.min_posts}</b>{_m('min_posts')}",
+            f"• <code>require_tags</code> (<code>REQUIRE_TAGS</code>): <code>{_e(req_txt)}</code>{_m('require_tags')}",
+            f"• <code>exclude_tags</code> (<code>EXCLUDE_TAGS</code>): <code>{_e(exc_txt)}</code>{_m('exclude_tags')}",
+            f"• <code>min_aspect</code> / <code>max_aspect</code>: <b>{cfg.min_aspect:g}–{cfg.max_aspect:g}</b>{_m('min_aspect')}{_m('max_aspect')} — <i>width/height (0.05..20)</i>",
+            f"• <code>score_weight</code> (<code>SCORE_WEIGHT</code>): <b>{cfg.score_power:g}</b>{_m('score_weight')} — <i>0=uniform, 1=linear, 2=strong</i>",
+            f"• <code>artist_credit</code> (<code>ARTIST_CREDIT</code>): <b>{_b(cfg.artist_credit)}</b>{_m('artist_credit')} — <i>post links in caption</i>",
             "",
-            "Example: <code>/set min_score 20</code> · <code>/set require_tags solo,highres</code>",
+            "<b>Commands:</b> <code>/filter require+ highres</code> · <code>/filter exclude+ comic</code> · <code>/set min_aspect 0.5</code>",
         ]
     elif sec == "gender":
-        go_txt = ", ".join(f"{k}={v}" for k, v in sorted(cfg.gender_overrides.items())[:8]) if cfg.gender_overrides else "(none)"
+        go_txt = ", ".join(f"{k}={v}" for k, v in sorted(cfg.gender_overrides.items())[:10]) if cfg.gender_overrides else "(none)"
         lines = [
             "🎲 <b>Config · Gender &amp; Favorites</b>",
             "",
-            f"• <code>gender</code>: <b>{_e(cfg.gender)}</b>{_m('gender')}",
-            f"• <code>female_chance</code>: <b>{cfg.female_chance}%</b>{_m('female_chance')} (<code>male_chance</code>: <b>{100 - cfg.female_chance}%</b>)",
-            f"• <code>max_streak</code>: <b>{cfg.gender_max_streak}</b>{_m('max_streak')}",
+            f"• <code>gender</code> (<code>GENDER</code>): <b>{_e(cfg.gender)}</b>{_m('gender')} — <i>random | female | male | any</i>",
+            f"• <code>female_chance</code> / <code>male_chance</code>: <b>{cfg.female_chance}% F</b> / <b>{100 - cfg.female_chance}% M</b>{_m('female_chance')} — <i>0..100</i>",
+            f"• <code>max_streak</code> (<code>GENDER_MAX_STREAK</code>): <b>{cfg.gender_max_streak}</b>{_m('max_streak')} — <i>0=no cap</i>",
             f"• <code>gender_overrides</code>: <code>{_e(go_txt)}</code>{_m('gender_overrides')}",
-            f"• <code>favorites</code>: <b>{len(cfg.favorites)}</b> character(s){_m('favorites')}",
+            f"• <code>favorites</code> (<code>FAVORITES</code>): <b>{len(cfg.favorites)}</b> character(s){_m('favorites')}",
             f"• <code>fav_chance</code>: <b>{cfg.fav_chance}%</b>{_m('fav_chance')} · <code>fav_min</code>/<code>fav_max</code>: <b>{cfg.fav_min}–{cfg.fav_max}</b>{_m('fav_min')}{_m('fav_max')}",
             "",
-            "Example: <code>/set female_chance 75</code> · <code>/fav add furina 3</code>",
+            "<b>Commands:</b> <code>/genderfix venti male</code> · <code>/fav add furina 3</code> · <code>/set female_chance 75</code>",
         ]
     elif sec == "wallpaper":
         lines = [
             "🖼 <b>Config · Wallpapers</b>",
             "",
-            f"• <code>wp_per_day</code>: <b>{cfg.wp_per_day}</b>/day{_m('wp_per_day')}",
-            f"• <code>wp_hour</code>: <b>{_fmt_clock(cfg.wp_minute)}</b>{_m('wp_hour')}",
-            f"• <code>wp_type</code>: <b>{_e(cfg.wp_type)}</b>{_m('wp_type')}",
-            f"• <code>wp_count</code>: <b>{cfg.wp_count}</b>{_m('wp_count')}",
-            f"• <code>wp_send</code>: <b>{_e(cfg.wp_send)}</b>{_m('wp_send')}",
-            f"• <code>wp_max_mb</code>: <b>{cfg.wp_max_bytes / 1048576:g} MB</b>{_m('wp_max_mb')}",
-            f"• <code>wp_min_px</code>: <b>{cfg.wp_min_px} px</b>{_m('wp_min_px')}",
+            f"• <code>wp_per_day</code> (<code>WALLPAPER_PER_DAY</code>): <b>{cfg.wp_per_day}</b>/day{_m('wp_per_day')} — <i>0..6 (0=off)</i>",
+            f"• <code>wp_hour</code> (<code>WALLPAPER_HOUR</code>): <b>{_fmt_clock(cfg.wp_minute)}</b>{_m('wp_hour')} — <i>24h or am/pm (e.g. 21:30)</i>",
+            f"• <code>wp_type</code> (<code>WALLPAPER_TYPE</code>): <b>{_e(cfg.wp_type)}</b>{_m('wp_type')} — <i>pc (wide) | mobile (tall)</i>",
+            f"• <code>wp_count</code> (<code>WALLPAPER_COUNT</code>): <b>{cfg.wp_count}</b>{_m('wp_count')} — <i>1..5 per drop</i>",
+            f"• <code>wp_send</code> (<code>WALLPAPER_SEND</code>): <b>{_e(cfg.wp_send)}</b>{_m('wp_send')} — <i>both (preview+file) | document</i>",
+            f"• <code>wp_max_mb</code> (<code>WALLPAPER_MAX_MB</code>): <b>{cfg.wp_max_bytes / 1048576:g} MB</b>{_m('wp_max_mb')} — <i>0.5..50</i>",
+            f"• <code>wp_min_px</code> (<code>WALLPAPER_MIN_PX</code>): <b>{cfg.wp_min_px} px</b>{_m('wp_min_px')} — <i>min long side</i>",
             "",
-            "Example: <code>/set wp_type mobile</code> · <code>/set wp_hour 20:00</code>",
+            "<b>Commands:</b> <code>/wallpaper pc</code> · <code>/set wp_per_day 2</code> · <code>/set wp_hour 20:00</code>",
         ]
     elif sec == "events":
+        cb_txt = ", ".join(f"{k}={v}" for k, v in sorted(cfg.custom_birthdays.items())[:6]) if cfg.custom_birthdays else "(none)"
         lines = [
             "🎂 <b>Config · Birthdays &amp; HoYoLAB</b>",
             "",
-            f"• <code>birthdays</code>: <b>{_b(cfg.birthdays)}</b>{_m('birthdays')} · <code>bday_hour</code>: <b>{_fmt_clock(cfg.bday_minute)}</b>{_m('bday_hour')} · <code>bday_count</code>: <b>{cfg.bday_count}</b>{_m('bday_count')}",
+            f"• <code>birthdays</code> (<code>BIRTHDAYS</code>): <b>{_b(cfg.birthdays)}</b>{_m('birthdays')} · <code>bday_hour</code>: <b>{_fmt_clock(cfg.bday_minute)}</b>{_m('bday_hour')} · <code>bday_count</code>: <b>{cfg.bday_count}</b>{_m('bday_count')}",
             f"• <code>bday_message</code>: <code>{_e(cfg.bday_message)}</code>{_m('bday_message')}",
-            f"• <code>custom_birthdays</code>: <b>{len(cfg.custom_birthdays)}</b> custom{_m('custom_birthdays')}",
+            f"• <code>custom_birthdays</code>: <b>{len(cfg.custom_birthdays)}</b> — <code>{_e(cb_txt)}</code>{_m('custom_birthdays')}",
             f"• <code>hoyolab_official</code>: <b>{_b(cfg.hoyolab_official)}</b>{_m('hoyolab_official')} · <code>hoyolab_interval</code>: <b>{cfg.hoyolab_interval}m</b>{_m('hoyolab_interval')}",
             f"• <code>hoyolab_birthdays</code>: <b>{_b(cfg.hoyolab_birthdays)}</b>{_m('hoyolab_birthdays')} · <code>hoyolab_calendars</code>: <b>{_b(cfg.hoyolab_calendars)}</b>{_m('hoyolab_calendars')}",
             f"• <code>hoyolab_specials</code>: <b>{_b(cfg.hoyolab_specials)}</b>{_m('hoyolab_specials')} · <code>hoyolab_wallpapers</code>: <b>{_b(cfg.hoyolab_wallpapers)}</b>{_m('hoyolab_wallpapers')}",
             f"• <code>hoyolab_uid</code>: <code>{_e(cfg.hoyolab_uid)}</code>{_m('hoyolab_uid')}",
             "",
-            "Example: <code>/set birthdays on</code> · <code>/set custom_birthdays Rem=02-02</code>",
+            "<b>Commands:</b> <code>/birthdays</code> · <code>/birthdays add Rem 02-02</code> · <code>/official</code>",
         ]
     elif sec == "system":
         ids_txt = ",".join(str(x) for x in cfg.index_ids) if cfg.index_ids else "(auto)"
         lines = [
             "🛠 <b>Config · Index, Backups &amp; Env-Only</b>",
             "",
-            f"• <code>index_posts</code>: <b>{_b(cfg.index_posts)}</b>{_m('index_posts')} · <code>index_pin</code>: <b>{_b(cfg.index_pin)}</b>{_m('index_pin')}",
-            f"• <code>index_ids</code>: <code>{_e(ids_txt)}</code>{_m('index_ids')}",
-            f"• <code>backup_hours</code>: <b>{cfg.backup_hours:g}h</b>{_m('backup_hours')}",
+            f"• <code>index_posts</code> (<code>INDEX_POSTS</code>): <b>{_b(cfg.index_posts)}</b>{_m('index_posts')} · <code>index_pin</code>: <b>{_b(cfg.index_pin)}</b>{_m('index_pin')}",
+            f"• <code>index_ids</code> (<code>INDEX_MESSAGE_IDS</code>): <code>{_e(ids_txt)}</code>{_m('index_ids')}",
+            f"• <code>backup_hours</code> (<code>BACKUP_INTERVAL_HOURS</code>): <b>{cfg.backup_hours:g}h</b>{_m('backup_hours')}",
             f"• <code>backup_chat_id</code>: <code>{_e(cfg.backup_chat_id or '(admin DM)')}</code>{_m('backup_chat_id')}",
             f"• <code>backup_gist_id</code>: <code>{_e(cfg.backup_gist_id or '(none)')}</code>{_m('backup_gist_id')}",
             f"• <code>backup_gist_file</code>: <code>{_e(cfg.backup_gist_file)}</code>{_m('backup_gist_file')}",
             f"• <code>self_update</code> <i>(env-only)</i>: <b>{'ON' if _env_on('SELF_UPDATE') else 'OFF'}</b> ({env_float('SELF_UPDATE_HOURS', 6):g}h)",
             "",
-            "<i>Secrets/bootstrap keys (tokens, API keys, ADMIN_USER_ID, SELF_UPDATE_URL/SHA256) stay env-only.</i>",
+            "<i>Secrets/bootstrap keys (TELEGRAM_BOT_TOKEN, GITHUB_TOKEN, ADMIN_USER_ID, DANBOORU_API_KEY, SELF_UPDATE_URL/SHA256) stay env-only.</i>",
         ]
     elif sec == "overrides":
         ov = state.get("overrides") or {}
@@ -5272,7 +5390,10 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
                 rows.append(f"• <code>{_e(ok_k)}</code> = <code>{_e(ok_v)}</code>")
         foc = state.get("focus") or {}
         if isinstance(foc, dict) and foc:
-            rows.append(f"• <code>focus</code> = <code>{_e(foc.get('bot_preset', ''))}</code>")
+            if foc.get("items"):
+                rows.append(f"• <code>focus.items</code> = <code>{len(foc['items'])} weighted entry(s)</code>")
+            else:
+                rows.append(f"• <code>focus</code> = <code>{_e(foc.get('bot_preset', ''))}</code>")
         if state.get("active_profile"):
             rows.append(f"• <code>active_profile</code> = <code>{_e(state.get('active_profile'))}</code>")
         if state.get("favorites_override") is not None:
@@ -5289,16 +5410,18 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
         lines = [
             f"⚙️ <b>Active Configuration</b> · <b>{len(ov_keys)}</b> live override(s)",
             "",
-            f"• Focus: <b>{_e(cfg.bot_preset)}</b> ({_e(', '.join(cfg.series_tags) or ', '.join(cfg.search_tags) or 'all')}) · Profile: <b>{_e(cfg.active_profile)}</b>",
-            f"• Schedule: <b>{cfg.interval}m</b> · Batch: <b>{cfg.count}</b> · Rating: <b>{_e(ratings_txt)}</b> · Score ≥ <b>{cfg.min_score}</b>",
-            f"• Gender: <b>{_e(cfg.gender)}</b> ({cfg.female_chance}% F) · Wallpaper: <b>{cfg.wp_per_day}/day ({_e(cfg.wp_type)})</b> · Birthdays: <b>{_b(cfg.birthdays)}</b>",
-            f"• Approval: <b>{_e(cfg.approval_mode)}</b> · Send as: <b>{_e(cfg.send_as)}</b> · Daily limit: <b>{cfg.daily_limit or 'off'}</b>",
+            f"• <b>Focus:</b> <b>{_e(cfg.bot_preset)}</b> ({_e(', '.join(cfg.series_tags) or ', '.join(cfg.search_tags) or 'all')}) · Profile: <b>{_e(cfg.active_profile)}</b>",
+            f"• <b>Schedule:</b> <b>{cfg.interval}m</b> · Batch: <b>{cfg.count}</b> · Slots: <b>{len(cfg.schedule_slots) or 'off'}</b> · Quiet: <b>{_e(qh_txt)}</b>",
+            f"• <b>Filters:</b> Rating <b>{_e(ratings_txt)}</b> · Score ≥ <b>{cfg.min_score}</b> · MinPosts <b>{cfg.min_posts}</b> · Aspect <b>{cfg.min_aspect:g}–{cfg.max_aspect:g}</b>",
+            f"• <b>Gender &amp; Favs:</b> <b>{_e(cfg.gender)}</b> ({cfg.female_chance}% F) · Streak ≤ <b>{cfg.gender_max_streak or '∞'}</b> · Favs <b>{len(cfg.favorites)}</b>",
+            f"• <b>Wallpaper &amp; Events:</b> WP <b>{cfg.wp_per_day}/day ({_e(cfg.wp_type)})</b> · Birthdays <b>{_b(cfg.birthdays)}</b> · HoYoLAB <b>{_b(cfg.hoyolab_official)}</b>",
+            f"• <b>Delivery:</b> <b>{_e(cfg.send_as)}</b> (≤{cfg.max_bytes / 1048576:g} MB) · Approval <b>{_e(cfg.approval_mode)}</b> · Daily limit <b>{cfg.daily_limit or 'off'}</b>",
             "",
-            "Tap a category below to inspect every setting.",
-            "Set any key (short name or exact <code>.env</code> name): <code>/set WALLPAPER_TYPE mobile</code>",
-            "Revert one: <code>/unset &lt;key&gt;</code> · Revert all: <code>/resetconfig</code>",
+            "Tap a category below for every setting, allowed values, and quick toggles.",
+            "Set any key (short or exact <code>.env</code> name): <code>/set WALLPAPER_TYPE mobile</code>",
+            "Revert one: <code>/unset &lt;key&gt;</code> · Dump all: <code>/config all</code> · Revert all: <code>/resetconfig</code>",
         ]
-    return "\n".join(lines), _config_keyboard(sec if sec != "overview" else "")
+    return "\n".join(lines), _config_keyboard(cfg, state, sec if sec != "overview" else "")
 
 
 def _build_favs_view(cfg: Config) -> str:
@@ -5821,43 +5944,147 @@ def _build_logs_view(n: int = 25) -> str:
     return f"📜 <b>Recent Logs</b> (last {len(lines)})\n\n<pre>{html.escape(raw)}</pre>"
 
 
-def _build_help_view() -> str:
-    return "\n".join([
-        "📖 <b>Admin Commands</b>",
-        "",
-        "<b>Dashboard &amp; Info</b>",
-        "• <code>/start</code>, <code>/status</code> — Interactive control panel",
-        "• <code>/stats</code> — Daily &amp; weekly analytics and health",
-        "• <code>/logs [n]</code> — Last n console log lines (default 25)",
-        "• <code>/config</code> — Active settings &amp; live overrides",
-        "",
-        "<b>On-Demand Posting</b>",
-        "• <code>/post</code> — Post a normal batch right now",
-        "• <code>/post furina 3</code> — Solo spotlight for a character",
-        "• <code>/wallpaper [pc|mobile]</code> — Trigger wallpaper drop",
-        "• <code>/official</code> — Check HoYoLAB official posts now",
-        "• <code>/index</code> — Publish/refresh channel #tag index",
-        "",
-        "<b>Live Controls (persisted)</b>",
-        "• <code>/pause</code> / <code>/resume</code> — Pause or resume schedule",
-        "• <code>/schedule</code> / <code>/skip</code> — View slots, quiet hours, or skip next slot",
-        "• <code>/queue</code> / <code>/retry</code> / <code>/clearqueue</code> — Manage content queue",
-        "• <code>/set &lt;key&gt; &lt;val&gt;</code> — Override any runtime setting (short key or exact .env name)",
-        "• <code>/unset &lt;key&gt;</code> — Revert one live setting back to .env",
-        "• <code>/resetconfig</code> — Revert all live overrides to .env",
-        "• <code>/fav [add|del] &lt;name&gt; [weight]</code> — Manage favorites",
-        "• <code>/char [add|del|find] ...</code> — Add, remove, or search custom characters",
-        "• <code>/focus [add|del|weight|series|tags|genshin|all|hashtags|reset]</code> — Switch or mix weighted focus live",
-        "• <code>/tag [series|char|artist|general] &lt;query&gt;</code> — Find official Danbooru tags",
-        "• <code>/profiles</code> / <code>/setprofile &lt;name&gt;</code> — View or switch tag profiles",
-        "",
-        "<b>Maintenance</b>",
-        "• <code>/ban &lt;post_id&gt;</code> — Permanently block a Danbooru post",
-        "• <code>/refreshchars</code> — Rebuild character/gender cache",
-        "• <code>/backup</code> — Backup data/ to GitHub Gist + send .zip",
-        "• <code>/restore</code> — Restore from Gist (<code>/restore gist</code>) or reply/send backup .zip",
-        "• <code>/update</code> / <code>/restart</code> — Pull from GitHub or restart",
-    ])
+_HELP_TABS = [
+    ("posting", "📤 Posting"),
+    ("config", "⚙️ Config & /set"),
+    ("focus", "🎯 Focus & Tags"),
+    ("chars", "👥 Chars & Favs"),
+    ("schedule", "📅 Schedule & Queue"),
+    ("system", "🛠 Maintenance"),
+]
+
+
+def _help_keyboard(active: str = "") -> dict:
+    def _btn(sec: str, label: str) -> dict:
+        return {"text": f"{label} ✓" if active == sec else label, "callback_data": f"hlp:{sec}"}
+    return {
+        "inline_keyboard": [
+            [_btn("posting", "📤 Posting"), _btn("config", "⚙️ Config & /set"), _btn("focus", "🎯 Focus & Tags")],
+            [_btn("chars", "👥 Chars & Favs"), _btn("schedule", "📅 Schedule & Queue"), _btn("system", "🛠 Maintenance")],
+            [{"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}],
+        ]
+    }
+
+
+def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
+    t = (topic or "overview").strip().lower()
+    if t in ("post", "posts", "wallpaper", "official"):
+        t = "posting"
+    elif t in ("set", "unset", "cfg", "settings"):
+        t = "config"
+    elif t in ("tag", "tags", "series", "profile", "profiles"):
+        t = "focus"
+    elif t in ("char", "fav", "favs", "favorites", "pool", "gender", "birthday", "birthdays"):
+        t = "chars"
+    elif t in ("sched", "queue", "approvals", "approval"):
+        t = "schedule"
+    elif t in ("maint", "backup", "restore", "ban", "logs", "update"):
+        t = "system"
+
+    if t == "posting":
+        lines = [
+            "📤 <b>Help · On-Demand Posting &amp; Previews</b>",
+            "",
+            "• <code>/post</code> — Post a normal scheduled batch right now",
+            "• <code>/post 8</code> — Post a normal batch of 8 images (1..10)",
+            "• <code>/post furina</code> / <code>/post furina 3</code> — Solo character spotlight",
+            "• <code>/post reze_(chainsaw_man) q 5</code> — Spotlight filtered to rating <code>q</code>",
+            "• <code>/post reze_(chainsaw_man) s,q 5</code> — Combined ratings (<code>s</code> or <code>q</code>)",
+            "• <code>/post reze_(chainsaw_man) s 3,q 5</code> — Multi-rating counts (3 <code>s</code> + 5 <code>q</code>)",
+            "• <code>/post s 3,q 5</code> — Normal batch with per-rating counts",
+            "• <code>/dryrun [same args as /post]</code> — Test picks &amp; see scores/IDs in DM without sending",
+            "• <code>/wallpaper [pc|mobile]</code> — Trigger an uncompressed wallpaper drop",
+            "• <code>/official</code> — Check HoYoLAB official feed right now",
+            "• <code>/index</code> — Publish or edit channel #tag index post(s)",
+        ]
+    elif t == "config":
+        lines = [
+            "⚙️ <b>Help · Live Config, /set &amp; /filter</b>",
+            "",
+            "• <code>/config</code> — Interactive tabbed config browser with quick toggles",
+            "• <code>/config &lt;section|all&gt;</code> — Jump to a tab (<code>schedule</code>, <code>focus</code>, <code>filters</code>, <code>gender</code>, <code>wallpaper</code>, <code>events</code>, <code>system</code>, <code>overrides</code>) or dump all",
+            "• <code>/set</code> — List every category &amp; settable key",
+            "• <code>/set &lt;key&gt; &lt;value&gt;</code> — Override any runtime setting (short key OR exact <code>.env</code> name, e.g. <code>/set WALLPAPER_TYPE mobile</code>)",
+            "• <code>/set &lt;key&gt; none</code> — Clear a list/text setting (hashtags, quiet_hours, schedule_slots, mascots, etc.)",
+            "• <code>/unset &lt;key&gt;</code> — Revert a single live override back to its <code>.env</code> default",
+            "• <code>/resetconfig</code> — Revert all live overrides + focus + profile back to <code>.env</code>",
+            "• <code>/filter</code> — Show active <code>require_tags</code> &amp; <code>exclude_tags</code>",
+            "• <code>/filter require+ highres</code> / <code>require- highres</code> — Add/remove required tag",
+            "• <code>/filter exclude+ comic</code> / <code>exclude- comic</code> — Add/remove excluded tag",
+        ]
+    elif t == "focus":
+        lines = [
+            "🎯 <b>Help · Focus, Weighted Mixing, Profiles &amp; Tags</b>",
+            "",
+            "• <code>/focus</code> — Show current preset, weighted mix, tags, and hashtags",
+            "• <code>/focus series honkai:_star_rail</code> — Switch to a series (auto-discovers chars)",
+            "• <code>/focus tags scenery, night_sky</code> — Switch to pure tag search mode",
+            "• <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code> — Mix multiple series/tags/chars by weight",
+            "• <code>/focus del &lt;tag&gt;</code> / <code>/focus weight &lt;tag&gt; &lt;w&gt;</code> — Remove or re-weight an entry in the mix",
+            "• <code>/focus genshin</code> / <code>/focus all</code> — Switch to Genshin roster or all Danbooru",
+            "• <code>/focus hashtags #HSR #Anime</code> (or <code>none</code>) — Override default caption hashtags",
+            "• <code>/focus reset</code> — Revert focus back to <code>.env</code>",
+            "• <code>/tag [series|char|artist|general] &lt;query&gt;</code> — Search official Danbooru tags &amp; aliases",
+            "• <code>/profiles</code> / <code>/setprofile &lt;name&gt;</code> — View or switch quality profiles",
+        ]
+    elif t == "chars":
+        lines = [
+            "👥 <b>Help · Characters, Pool, Gender, Favorites &amp; Birthdays</b>",
+            "",
+            "• <code>/pool</code> — Summary of cached character pool (F / M / unknown counts)",
+            "• <code>/pool female|male|unknown|&lt;search&gt;</code> — List or search characters in cache",
+            "• <code>/char</code> / <code>/char find &lt;query&gt;</code> — View custom chars or search Danbooru tags",
+            "• <code>/char add name=tag1|tag2</code> / <code>/char del &lt;name&gt;</code> — Add/remove custom character",
+            "• <code>/genderfix &lt;name&gt; &lt;male|female|clear&gt;</code> — Fix misdetected character gender live",
+            "• <code>/fav</code> / <code>/fav add &lt;name&gt; [weight]</code> / <code>/fav del &lt;name&gt;</code> — Manage favorites",
+            "• <code>/birthdays</code> — Today's &amp; upcoming birthdays (next 14 days)",
+            "• <code>/birthdays add &lt;name&gt; &lt;MM-DD&gt;</code> / <code>del &lt;name&gt;</code> — Manage custom birthdays live",
+            "• <code>/refreshchars</code> — Clear &amp; rebuild <code>characters.json</code> cache from Danbooru",
+        ]
+    elif t == "schedule":
+        lines = [
+            "📅 <b>Help · Schedule, Queue &amp; Approvals</b>",
+            "",
+            "• <code>/start</code> / <code>/status</code> — Interactive status dashboard",
+            "• <code>/stats</code> — Today's &amp; 7-day analytics, queue depth, failure count",
+            "• <code>/pause</code> / <code>/resume</code> — Pause or resume scheduled posting",
+            "• <code>/schedule</code> — View daily slots, quiet hours, and daily limit counter",
+            "• <code>/skip</code> — Skip the next scheduled slot or interval batch",
+            "• <code>/queue</code> — Inspect pending, partially delivered, and failed queue items",
+            "• <code>/retry</code> / <code>/retry uncertain</code> — Re-queue failed (or ambiguous) items",
+            "• <code>/clearqueue</code> — Clear pending queue items (with confirmation)",
+            "• <code>/approvals</code> — List pending manual approvals &amp; uncertain writes",
+            "• <code>/reconcile &lt;id&gt; delivered|retry|discard</code> / <code>/clearuncertain</code> — Resolve uncertain previews",
+        ]
+    elif t == "system":
+        lines = [
+            "🛠 <b>Help · Moderation, Backups, Logs &amp; Updates</b>",
+            "",
+            "• <code>/logs [n]</code> — Show last <code>n</code> console log lines (default 25, max 60)",
+            "• <code>/ban &lt;post_id&gt;</code> — Permanently block a Danbooru post ID",
+            "• <code>/unban &lt;post_id&gt;</code> — Remove a post ID from history blocklist",
+            "• <code>/backup</code> — Push snapshot to GitHub Gist + send portable <code>.zip</code>",
+            "• <code>/restore gist</code> — Restore <code>data/</code> from GitHub Gist and restart",
+            "• Send/reply <code>.zip</code> with <code>/restore</code> — Restore <code>data/</code> from backup zip",
+            "• <code>/update</code> — Pull latest script from GitHub and restart",
+            "• <code>/restart</code> — Restart bot process cleanly",
+        ]
+    else:
+        lines = [
+            "📖 <b>Admin Command Reference</b>",
+            "",
+            "Everything from <code>.env</code> (except tokens/secrets) can be controlled live from this DM:",
+            "",
+            "• <b>Posting:</b> <code>/post</code> (supports <code>char</code>, <code>rating</code>, <code>s 3,q 5</code>), <code>/dryrun</code>, <code>/wallpaper</code>, <code>/official</code>, <code>/index</code>",
+            "• <b>Live Config:</b> <code>/config</code>, <code>/set &lt;key&gt; &lt;val&gt;</code>, <code>/unset &lt;key&gt;</code>, <code>/resetconfig</code>, <code>/filter</code>",
+            "• <b>Focus &amp; Tags:</b> <code>/focus</code> (single or weighted <code>/focus add</code>), <code>/tag</code>, <code>/profiles</code>, <code>/setprofile</code>",
+            "• <b>Chars &amp; Events:</b> <code>/pool</code>, <code>/char</code>, <code>/genderfix</code>, <code>/fav</code>, <code>/birthdays</code>, <code>/refreshchars</code>",
+            "• <b>Schedule &amp; Queue:</b> <code>/start</code>, <code>/stats</code>, <code>/pause</code>, <code>/resume</code>, <code>/schedule</code>, <code>/skip</code>, <code>/queue</code>, <code>/approvals</code>",
+            "• <b>Maintenance:</b> <code>/logs</code>, <code>/ban</code>, <code>/unban</code>, <code>/backup</code>, <code>/restore</code>, <code>/update</code>, <code>/restart</code>",
+            "",
+            "Tap a topic below for full syntax &amp; examples, or run <code>/help all</code>.",
+        ]
+    return "\n".join(lines), _help_keyboard(t if t != "overview" else "")
 
 
 def _send_admin_msg(cfg: Config, chat_id: str, text: str, reply_markup: Optional[dict] = None) -> None:
@@ -6013,6 +6240,46 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                         else:
                             _send_admin_msg(cfg, chat_id, txt, kb)
                         toast = f"Config: {sec}"
+                    elif data.startswith("hlp:"):
+                        topic = data.split(":", 1)[1].strip().lower()
+                        txt, kb = _build_help_view(topic)
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                        else:
+                            _send_admin_msg(cfg, chat_id, txt, kb)
+                        toast = f"Help: {topic}"
+                    elif data.startswith("cset:"):
+                        _, sec, key, val = (data.split(":", 3) + ["", "", ""])[:4]
+                        if key == "_pause":
+                            new_p = not bool(state.get("paused", False))
+                            state.set("paused", new_p)
+                            WAKE.set()
+                            toast = "⏸ Paused" if new_p else "▶️ Resumed"
+                        elif key == "_skip":
+                            if cfg.schedule_slots:
+                                today = local_today()
+                                sched = state.get("scheduler_slots") or {}
+                                done_s = set(sched.get("done") or []) | set(sched.get("skipped") or []) if sched.get("date") == today else set()
+                                nxt = next((sl for sl in cfg.schedule_slots if sl["time"] not in done_s), None)
+                                if nxt:
+                                    _mark_schedule_slot(state, nxt["time"], kind="skipped", today=today)
+                                    toast = f"⏭ Skipped {nxt['time']}"
+                                else:
+                                    toast = "No slots left today"
+                            else:
+                                state.set("skip_next_interval", True)
+                                toast = "⏭ Next batch skipped"
+                        elif key == "_reset":
+                            _, ckb = _create_confirm(state, "resetconfig")
+                            _send_admin_msg(cfg, chat_id, "⚠️ Clear all live overrides and restart?", ckb)
+                            toast = "Confirm reset"
+                        else:
+                            ok, _ = _set_override(cfg, state, key, val)
+                            toast = f"{key} → {val}" if ok else "Update failed"
+                        if key != "_reset":
+                            txt, kb = _build_config_view(cfg, state, sec)
+                            if msg_id:
+                                _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
                     elif data.startswith("ap:"):
                         _, aid, ans = (data.split(":", 2) + ["", ""])[:3]
                         def _handle_ap(d: Dict[str, object]) -> Optional[dict]:
@@ -6094,8 +6361,9 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                         if msg_id:
                             _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
                     elif data == "view:config":
+                        txt, kb = _build_config_view(cfg, state)
                         if msg_id:
-                            _edit_admin_msg(cfg, chat_id, msg_id, _build_config_view(cfg, state), back_kb)
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
                     elif data == "view:favs":
                         if msg_id:
                             _edit_admin_msg(cfg, chat_id, msg_id, _build_favs_view(cfg), back_kb)
@@ -6144,7 +6412,14 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     txt, kb = build_dashboard(cfg, hist, state, banner=banner)
                     _send_admin_msg(cfg, chat_id, txt, kb)
                 elif cmd == "/help":
-                    _send_admin_msg(cfg, chat_id, _build_help_view())
+                    topic = args[0].strip().lower() if args else "overview"
+                    if topic == "all":
+                        for hk, _ in _HELP_TABS:
+                            htxt, _ = _build_help_view(hk)
+                            _send_admin_msg(cfg, chat_id, htxt)
+                    else:
+                        htxt, hkb = _build_help_view(topic)
+                        _send_admin_msg(cfg, chat_id, htxt, hkb)
                 elif cmd == "/stats":
                     _send_admin_msg(cfg, chat_id, _build_stats_view(cfg, hist, state))
                 elif cmd == "/logs":
@@ -6775,6 +7050,147 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                             _send_admin_msg(cfg, chat_id, f"Custom character <code>{html.escape(cname)}</code> not found.")
                     else:
                         _send_admin_msg(cfg, chat_id, _build_chars_view(state))
+                elif cmd in ("/dryrun", "/preview"):
+                    char_arg, r_plan, cnt_arg = _parse_post_args(args)
+                    _send_admin_msg(cfg, chat_id, "🧪 Running dry-run preview (nothing will be posted or recorded)...")
+                    _queue_action("dryrun", chat_id, {"char": char_arg, "count": cnt_arg, "rating_plan": r_plan})
+                elif cmd == "/pool":
+                    try:
+                        chars = apply_gender_overrides(cfg, get_characters(cfg))
+                    except Exception as exc:
+                        _send_admin_msg(cfg, chat_id, f"❌ Could not load character pool: <code>{html.escape(str(exc)[:200])}</code>")
+                    else:
+                        if not chars:
+                            _send_admin_msg(cfg, chat_id, "👥 Character pool is empty (tag/all mode active, or run <code>/refreshchars</code>).")
+                        else:
+                            f_l = sorted(k for k, v in chars.items() if v.get("gender") == "female")
+                            m_l = sorted(k for k, v in chars.items() if v.get("gender") == "male")
+                            u_l = sorted(k for k, v in chars.items() if v.get("gender") not in ("female", "male"))
+                            sub = args[0].strip().lower() if args else ""
+                            if sub in ("female", "f", "male", "m", "unknown", "u", "?"):
+                                chosen = f_l if sub in ("female", "f") else (m_l if sub in ("male", "m") else u_l)
+                                hdr = "👩 Female" if sub in ("female", "f") else ("👨 Male" if sub in ("male", "m") else "❓ Unknown")
+                                body = ", ".join(html.escape(x) for x in chosen[:80]) + (f" ... (+{len(chosen) - 80})" if len(chosen) > 80 else "")
+                                _send_admin_msg(cfg, chat_id, f"{hdr} <b>Pool ({len(chosen)})</b>\n\n{body or '<i>(none)</i>'}")
+                            elif args:
+                                q = " ".join(args).strip().lower()
+                                matches = [
+                                    f"• <b>{html.escape(k)}</b> ({v.get('gender', '?')}) — <code>{html.escape(', '.join(v.get('tags') or []))}</code>"
+                                    for k, v in sorted(chars.items())
+                                    if q in k.lower() or any(q in t for t in (v.get("tags") or []))
+                                ]
+                                _send_admin_msg(
+                                    cfg, chat_id,
+                                    f"🔍 <b>Pool Search '{html.escape(q)}' ({len(matches)})</b>\n\n"
+                                    + ("\n".join(matches[:25]) if matches else "<i>No matching characters in pool.</i>")
+                                )
+                            else:
+                                _send_admin_msg(
+                                    cfg, chat_id,
+                                    f"👥 <b>Character Pool ({len(chars)} total)</b>\n\n"
+                                    f"• 👩 Female: <b>{len(f_l)}</b>\n"
+                                    f"• 👨 Male: <b>{len(m_l)}</b>\n"
+                                    f"• ❓ Unknown: <b>{len(u_l)}</b>\n\n"
+                                    "Inspect: <code>/pool female</code> · <code>/pool male</code> · <code>/pool &lt;name&gt;</code>"
+                                )
+                elif cmd in ("/birthdays", "/bday"):
+                    sub = args[0].strip().lower() if args else ""
+                    if sub == "add" and len(args) >= 3:
+                        md = args[-1].strip()
+                        cname = " ".join(args[1:-1]).strip().lower()
+                        if not re.fullmatch(r"\d{2}-\d{2}", md) or not cname:
+                            _send_admin_msg(cfg, chat_id, "Usage: <code>/birthdays add Rem 02-02</code>")
+                        else:
+                            cb = dict(cfg.custom_birthdays)
+                            cb[cname] = md
+                            raw_cb = ", ".join(f"{k}={v}" for k, v in sorted(cb.items()))
+                            ok, reply = _set_override(cfg, state, "custom_birthdays", raw_cb)
+                            if ok and not cfg.birthdays:
+                                _set_override(cfg, state, "birthdays", "on")
+                            _send_admin_msg(cfg, chat_id, ("🎂 " if ok else "❌ ") + reply)
+                    elif sub in ("del", "rm", "remove") and len(args) >= 2:
+                        cname = " ".join(args[1:]).strip().lower()
+                        cb = dict(cfg.custom_birthdays)
+                        if cname in cb:
+                            del cb[cname]
+                            raw_cb = ", ".join(f"{k}={v}" for k, v in sorted(cb.items())) if cb else "none"
+                            _set_override(cfg, state, "custom_birthdays", raw_cb)
+                            _send_admin_msg(cfg, chat_id, f"🗑 Removed custom birthday for <b>{html.escape(cname.title())}</b>.")
+                        else:
+                            _send_admin_msg(cfg, chat_id, f"❌ No custom birthday found for <code>{html.escape(cname)}</code>.")
+                    else:
+                        lt = time.localtime()
+                        leap = _is_leap(lt.tm_year)
+                        table: Dict[str, str] = {}
+                        if cfg.bot_preset == "genshin":
+                            table.update(BIRTHDAYS)
+                        table.update(cfg.custom_birthdays)
+                        today_md = time.strftime("%m-%d", lt)
+                        upcoming: List[Tuple[int, str, str]] = []
+                        for offset_d in range(15):
+                            t_lt = time.localtime(time.time() + offset_d * 86400)
+                            md = time.strftime("%m-%d", t_lt)
+                            for bname, bmd in table.items():
+                                if bmd == md or (md == "02-28" and not leap and bmd == "02-29"):
+                                    upcoming.append((offset_d, md, bname.title()))
+                        rows = [
+                            f"{'🎂' if od == 0 else '•'} <code>{md}</code> — <b>{html.escape(bn)}</b>" + (" <i>(TODAY)</i>" if od == 0 else "")
+                            for od, md, bn in upcoming[:25]
+                        ]
+                        _send_admin_msg(
+                            cfg, chat_id,
+                            f"🎂 <b>Birthdays</b> (enabled: <b>{'ON' if cfg.birthdays else 'OFF'}</b> · at <b>{_fmt_clock(cfg.bday_minute)}</b> · custom: <b>{len(cfg.custom_birthdays)}</b>)\n\n"
+                            + ("\n".join(rows) if rows else "<i>No birthdays in the next 14 days for current preset.</i>")
+                            + "\n\nAdd/remove: <code>/birthdays add Rem 02-02</code> · <code>/birthdays del rem</code>"
+                        )
+                elif cmd == "/genderfix":
+                    if len(args) < 2 or args[-1].strip().lower() not in ("male", "female", "clear", "del"):
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/genderfix &lt;name&gt; &lt;male|female|clear&gt;</code>")
+                    else:
+                        gval = args[-1].strip().lower()
+                        cname = " ".join(args[:-1]).strip().lower()
+                        go = dict(cfg.gender_overrides)
+                        if gval in ("clear", "del"):
+                            if cname in go:
+                                del go[cname]
+                                raw_go = ", ".join(f"{k}={v}" for k, v in sorted(go.items())) if go else "none"
+                                _set_override(cfg, state, "gender_overrides", raw_go)
+                                _send_admin_msg(cfg, chat_id, f"♻️ Cleared gender override for <b>{html.escape(cname)}</b>.")
+                            else:
+                                _send_admin_msg(cfg, chat_id, f"❌ No gender override for <code>{html.escape(cname)}</code>.")
+                        else:
+                            go[cname] = gval
+                            raw_go = ", ".join(f"{k}={v}" for k, v in sorted(go.items()))
+                            ok, reply = _set_override(cfg, state, "gender_overrides", raw_go)
+                            _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                elif cmd == "/filter":
+                    if not args:
+                        req_s = ", ".join(sorted(cfg.require)) or "(none)"
+                        exc_s = ", ".join(sorted(cfg.exclude)) or "(none)"
+                        _send_admin_msg(
+                            cfg, chat_id,
+                            f"🔍 <b>Active Tag Filters</b>\n\n"
+                            f"• <b>Require:</b> <code>{html.escape(req_s)}</code>\n"
+                            f"• <b>Exclude:</b> <code>{html.escape(exc_s)}</code>\n\n"
+                            "Update live:\n"
+                            "• <code>/filter require+ highres</code> · <code>/filter require- solo</code>\n"
+                            "• <code>/filter exclude+ comic</code> · <code>/filter exclude- 4koma</code>"
+                        )
+                    elif len(args) >= 2 and args[0].lower() in ("require+", "require-", "exclude+", "exclude-"):
+                        op = args[0].lower()
+                        toks = [_norm_tag(t) for t in re.split(r"[,;\s]+", " ".join(args[1:])) if t.strip()]
+                        is_req = op.startswith("require")
+                        cur_set = set(cfg.require if is_req else cfg.exclude)
+                        if op.endswith("+"):
+                            cur_set.update(toks)
+                        else:
+                            cur_set.difference_update(toks)
+                        key = "require_tags" if is_req else "exclude_tags"
+                        val = ",".join(sorted(cur_set)) if cur_set else "none"
+                        ok, reply = _set_override(cfg, state, key, val)
+                        _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                    else:
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/filter require+ highres</code> · <code>/filter exclude+ comic</code>")
                 elif cmd == "/ban":
                     if not args or not args[0].isdigit():
                         _send_admin_msg(cfg, chat_id, "Usage: <code>/ban &lt;danbooru_post_id&gt;</code>")
@@ -6782,18 +7198,27 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                         pid = int(args[0])
                         hist.add(pid, "")
                         _send_admin_msg(cfg, chat_id, f"🚫 Post <code>{pid}</code> added to history blocklist.")
+                elif cmd == "/unban":
+                    if not args or not args[0].isdigit():
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/unban &lt;danbooru_post_id&gt;</code>")
+                    else:
+                        pid = int(args[0])
+                        removed = hist.remove(pid)
+                        _send_admin_msg(
+                            cfg, chat_id,
+                            f"✅ Post <code>{pid}</code> removed from history blocklist." if removed else f"Post <code>{pid}</code> was not in history."
+                        )
                 elif cmd == "/post":
-                    char_arg = ""
-                    cnt_arg = 0
-                    if args:
-                        if args[-1].isdigit() and len(args) >= 2:
-                            cnt_arg = max(1, min(10, int(args[-1])))
-                            char_arg = " ".join(args[:-1])
-                        elif not args[0].isdigit():
-                            char_arg = " ".join(args)
-                    label_txt = f"spotlight for <b>{html.escape(char_arg)}</b>" if char_arg else "normal batch"
+                    char_arg, r_plan, cnt_arg = _parse_post_args(args)
+                    r_desc = ""
+                    if r_plan:
+                        r_desc = " [" + ", ".join(
+                            (",".join(rl) if rl else "any") + (f"×{rc}" if rc > 0 else "")
+                            for rl, rc in r_plan
+                        ) + "]"
+                    label_txt = (f"spotlight for <b>{html.escape(char_arg)}</b>" if char_arg else "normal batch") + html.escape(r_desc)
                     _send_admin_msg(cfg, chat_id, f"📤 Queued {label_txt}...")
-                    _queue_action("post", chat_id, {"char": char_arg, "count": cnt_arg})
+                    _queue_action("post", chat_id, {"char": char_arg, "count": cnt_arg, "rating_plan": r_plan})
                 elif cmd == "/wallpaper":
                     kind = args[0].lower() if args and args[0].lower() in ("pc", "mobile") else cfg.wp_type
                     _send_admin_msg(cfg, chat_id, f"🖼 Queued <b>{kind}</b> wallpaper drop...")
@@ -6844,7 +7269,84 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                 STOP.wait(10)
 
 
-def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, state: Optional[State] = None) -> Tuple[int, str]:
+def _parse_rating_tokens(spec: str) -> Optional[List[str]]:
+    """Parse 's,q' or 'sfw' or 'any' -> ['s', 'q'] or [] (any), or None if invalid."""
+    low = (spec or "").strip().lower()
+    if not low:
+        return None
+    if low in ("any", "all"):
+        return []
+    out: List[str] = []
+    for tok in re.split(r"[,\s]+", low):
+        if not tok:
+            continue
+        mapped = _RATING_WORDS.get(tok, tok)
+        if mapped not in ("g", "s", "q", "e"):
+            return None
+        if mapped not in out:
+            out.append(mapped)
+    return out if out else None
+
+
+def _parse_post_args(args: List[str]) -> Tuple[str, Optional[List[Tuple[List[str], int]]], int]:
+    """Parse /post arguments into (char_query, rating_plan, total_count).
+    Supports:
+      /post
+      /post 5
+      /post reze_(chainsaw_man)
+      /post reze_(chainsaw_man) 5
+      /post reze_(chainsaw_man) q 5
+      /post reze_(chainsaw_man) s,q 5
+      /post reze_(chainsaw_man) s 3,q 5
+      /post q 5  |  /post s,q 5  |  /post s 3,q 5
+    """
+    raw = " ".join(args or []).strip()
+    if not raw:
+        return "", None, 0
+    if raw.isdigit():
+        return "", None, max(1, min(10, int(raw)))
+
+    # 1. Per-rating count pairs: e.g. 's 3,q 5' or 's 3, q 5'
+    r_word = r"(?:general|safe|sfw|sensitive|questionable|explicit|any|all|[gsqe])"
+    pair_re = re.compile(rf"(?:^|\s)({r_word}\s+\d+(?:\s*,\s*{r_word}\s+\d+)+)$", re.I)
+    m = pair_re.search(raw)
+    if m:
+        tail = m.group(1)
+        prefix = raw[:m.start()].strip()
+        plan: List[Tuple[List[str], int]] = []
+        total = 0
+        for seg in tail.split(","):
+            seg_p = seg.strip().split()
+            r_list = _parse_rating_tokens(seg_p[0])
+            cnt = max(1, min(10, int(seg_p[1])))
+            if r_list is not None:
+                plan.append((r_list, cnt))
+                total += cnt
+        if plan:
+            return prefix, plan, total
+
+    # 2. Optional trailing count + optional rating list (e.g. 'q 5', 's,q 5', 'q')
+    toks = raw.split()
+    cnt_arg = 0
+    if toks and toks[-1].isdigit() and len(toks) >= 2:
+        cnt_arg = max(1, min(10, int(toks[-1])))
+        toks = toks[:-1]
+    rest = " ".join(toks).strip()
+
+    rlist_re = re.compile(rf"(?:^|\s)({r_word}(?:\s*,\s*(?:general|safe|sfw|sensitive|questionable|explicit|[gsqe]))*)$", re.I)
+    m2 = rlist_re.search(rest)
+    if m2:
+        tail = m2.group(1)
+        r_list = _parse_rating_tokens(tail)
+        if r_list is not None:
+            prefix = rest[:m2.start()].strip()
+            return prefix, [(r_list, cnt_arg)], cnt_arg
+
+    return rest, None, cnt_arg
+
+
+def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, state: Optional[State] = None,
+                   rating_plan: Optional[List[Tuple[List[str], int]]] = None) -> Tuple[int, str]:
     """Post a solo spotlight album for a requested character name or tag."""
     chars = apply_gender_overrides(cfg, get_characters(cfg))
     want = char_query.strip().lower()
@@ -6867,8 +7369,11 @@ def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, 
     orig_bday_msg = cfg.bday_message
     try:
         cfg.bday_count = count or cfg.count
+        eff_plan = None
+        if rating_plan:
+            eff_plan = [(rl, rc if rc > 0 else (count or cfg.count)) for rl, rc in rating_plan]
         cfg.bday_message = f"✨ {label} Spotlight"
-        n = run_birthday(cfg, hist, label, info, state=state, kind_label="spotlight")
+        n = run_birthday(cfg, hist, label, info, state=state, kind_label="spotlight", rating_plan=eff_plan)
         if n:
             SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
             SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
@@ -6888,7 +7393,48 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
             break
         chat_id = str(payload.get("chat_id") or "")
         try:
-            if action == "post":
+            if action == "dryrun":
+                char_q = str(payload.get("char") or "").strip()
+                cnt = int(payload.get("count") or 0)
+                r_plan = payload.get("rating_plan")
+                if not isinstance(r_plan, list):
+                    r_plan = None
+                want = cnt or cfg.count
+                SESSION_STATS["busy"] = "dry-run preview..."
+                orig_ratings = list(cfg.ratings)
+                try:
+                    if r_plan and not char_q:
+                        total_picked = 0
+                        for rl, rc in r_plan:
+                            cfg.ratings = list(rl)
+                            total_picked += run_once(cfg, hist, dry_run=True, state=state, count_override=(rc or want))
+                        note = f"🧪 Dry-run picked <b>{total_picked}</b> image(s) (see <code>/logs</code> for exact post IDs)."
+                    elif char_q:
+                        eff_ratings = r_plan[0][0] if r_plan else list(cfg.ratings)
+                        cfg.ratings = list(eff_ratings)
+                        chars = apply_gender_overrides(cfg, get_characters(cfg))
+                        want_low = char_q.lower()
+                        label = next((l for l, v in chars.items() if l.lower() == want_low or {default_tag(want_low), _norm_tag(want_low)} & set(v["tags"])), None)
+                        qtag = random.choice(chars[label]["tags"]) if label else default_tag(want_low, cfg.series_tags)
+                        narrow = f"rating:{','.join(cfg.ratings)}" if (cfg.ratings and any(r in ("q", "e") for r in cfg.ratings)) else ("solo" if "solo" in cfg.require else "")
+                        posts = fetch_random_posts(cfg, qtag, narrow)
+                        ok_posts = [p for p in posts if post_is_acceptable(cfg, hist, set(), p, {qtag}, state=state) and choose_variant(cfg, p)]
+                        lines_d = [
+                            f"• <code>{p['id']}</code> · rating <b>{p.get('rating')}</b> · score <b>{p.get('score')}</b> · {p.get('image_width')}×{p.get('image_height')}"
+                            for p in ok_posts[:want]
+                        ]
+                        note = (
+                            f"🧪 <b>Dry-run for {html.escape(label or pretty_name(qtag))}</b> (<code>{html.escape(qtag)}</code>)\n"
+                            f"Found {len(ok_posts)}/{len(posts)} matching posts:\n" + ("\n".join(lines_d) if lines_d else "<i>(none matched)</i>")
+                        )
+                    else:
+                        n_dry = run_once(cfg, hist, dry_run=True, state=state, count_override=want)
+                        note = f"🧪 Dry-run picked <b>{n_dry}</b> image(s) (check <code>/logs</code> for picked post IDs)."
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, note)
+                finally:
+                    cfg.ratings = orig_ratings
+            elif action == "post":
                 rem_day = _daily_remaining(cfg, state)
                 if rem_day is not None and rem_day <= 0:
                     if chat_id:
@@ -6896,17 +7442,54 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                     continue
                 char_q = str(payload.get("char") or "").strip()
                 cnt = int(payload.get("count") or 0)
+                r_plan = payload.get("rating_plan")
+                if not isinstance(r_plan, list):
+                    r_plan = None
                 want = cnt or cfg.count
                 if rem_day is not None:
                     want = min(want, rem_day)
                 SESSION_STATS["busy"] = f"posting {char_q or 'batch'}..."
                 if char_q:
-                    n_sp, msg = _run_spotlight(cfg, hist, char_q, want, state=state)
+                    capped_plan = r_plan
+                    if r_plan and rem_day is not None:
+                        capped_plan = []
+                        left = rem_day
+                        for rl, rc in r_plan:
+                            if left <= 0:
+                                break
+                            ask = min(rc if rc > 0 else cfg.count, left)
+                            capped_plan.append((rl, ask))
+                            left -= ask
+                    n_sp, msg = _run_spotlight(cfg, hist, char_q, want, state=state, rating_plan=capped_plan)
                     if n_sp:
                         _bump_daily_posted(state, n_sp)
                         record_analytics(state, "published", n_sp, profile="spotlight")
                     if chat_id:
                         _send_admin_msg(cfg, chat_id, msg)
+                elif r_plan:
+                    orig_ratings = list(cfg.ratings)
+                    total_sent = 0
+                    try:
+                        for rl, rc in r_plan:
+                            rem_now = _daily_remaining(cfg, state)
+                            if rem_now is not None and rem_now <= 0:
+                                break
+                            ask = rc if rc > 0 else cfg.count
+                            if rem_now is not None:
+                                ask = min(ask, rem_now)
+                            cfg.ratings = list(rl)
+                            n_seg = run_once(cfg, hist, state=state, count_override=ask)
+                            if n_seg:
+                                total_sent += n_seg
+                                SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n_seg
+                                SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
+                                _bump_daily_posted(state, n_seg)
+                                pname, _ = get_active_profile(cfg, state)
+                                record_analytics(state, "published", n_seg, profile=pname)
+                    finally:
+                        cfg.ratings = orig_ratings
+                    if chat_id:
+                        _send_admin_msg(cfg, chat_id, f"✅ Posted <b>{total_sent}</b> image(s)." if total_sent else "⚠️ Nothing new to post.")
                 else:
                     n = run_once(cfg, hist, state=state, count_override=want)
                     if n:
