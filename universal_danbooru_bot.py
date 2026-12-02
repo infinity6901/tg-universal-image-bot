@@ -330,13 +330,13 @@ def env_list(name: str, default: str) -> List[str]:
     return [t.strip().lower() for t in re.split(r"[,\s]+", raw) if t.strip()]
 
 
-def parse_clock(name: str, default_min: int) -> int:
-    """Time of day from an env var -> minutes after midnight.
+def _parse_clock_str(raw: str) -> Optional[int]:
+    """Parse clock string -> minutes after midnight (0..1439), or None if invalid.
     Accepts 9, 09:30, 6:30, 6.30, 6:30 am, 6:30pm, 18:45, 12 am (midnight), 12 pm (noon)."""
-    raw = (os.environ.get(name) or "").strip().lower()
-    if not raw:
-        return default_min
-    m = re.fullmatch(r"(\d{1,2})(?:[:.](\d{2}))?\s*([ap])?\.?(?:m\.?)?", raw)
+    s = (raw or "").strip().lower()
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d{1,2})(?:[:.](\d{2}))?\s*([ap])?\.?(?:m\.?)?", s)
     if m:
         hour, minute, ampm = int(m.group(1)), int(m.group(2) or 0), m.group(3)
         if minute < 60:
@@ -344,6 +344,31 @@ def parse_clock(name: str, default_min: int) -> int:
                 return (hour % 12 + (12 if ampm == "p" else 0)) * 60 + minute
             if not ampm and hour <= 23:
                 return hour * 60 + minute
+    return None
+
+
+def _fmt_clock(mins: int) -> str:
+    m = max(0, min(1439, int(mins)))
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def _parse_bool_str(raw: str) -> Optional[bool]:
+    s = (raw or "").strip().lower()
+    if s in ("1", "true", "yes", "on", "enable", "enabled"):
+        return True
+    if s in ("0", "false", "no", "off", "disable", "disabled"):
+        return False
+    return None
+
+
+def parse_clock(name: str, default_min: int) -> int:
+    """Time of day from an env var -> minutes after midnight."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default_min
+    parsed = _parse_clock_str(raw)
+    if parsed is not None:
+        return parsed
     log(f"[WARN] {name}='{raw}' is not a time (use 9, 06:30, 6:30 am or 18:45); "
         f"using {default_min // 60:02d}:{default_min % 60:02d}")
     return default_min
@@ -743,6 +768,72 @@ class Config:
         self.backup_hours = env_float("BACKUP_INTERVAL_HOURS", 12.0)
         self.backup_chat_id = (e("BACKUP_CHAT_ID") or "").strip()
         self.max_attempts = self.count * 10  # character tries per batch before giving up
+        self._base_env = {
+            "chat_id": self.chat_id,
+            "count": self.count,
+            "interval": self.interval,
+            "schedule_slots": copy.deepcopy(self.schedule_slots),
+            "quiet_hours": self.quiet_hours,
+            "daily_limit": self.daily_limit,
+            "missed_slot_policy": self.missed_slot_policy,
+            "send_as": self.send_as,
+            "ratings": list(self.ratings),
+            "min_score": self.min_score,
+            "min_posts": self.min_posts,
+            "require": set(self.require),
+            "exclude": set(self.exclude),
+            "gender": self.gender,
+            "female_chance": self.female_chance,
+            "gender_max_streak": self.gender_max_streak,
+            "hashtags": self.hashtags,
+            "min_aspect": self.min_aspect,
+            "max_aspect": self.max_aspect,
+            "base_alias_text": self.base_alias_text,
+            "only_chars": list(self.only_chars),
+            "bot_preset": self.bot_preset,
+            "series_tags": list(self.series_tags),
+            "search_tags": list(self.search_tags),
+            "discover_max_chars": self.discover_max_chars,
+            "custom_birthdays": copy.deepcopy(self.custom_birthdays),
+            "default_hashtags": self.default_hashtags,
+            "active_profile": self.active_profile,
+            "approval_mode": self.approval_mode,
+            "score_power": self.score_power,
+            "artist_credit": self.artist_credit,
+            "wp_per_day": self.wp_per_day,
+            "wp_minute": self.wp_minute,
+            "wp_type": self.wp_type,
+            "wp_count": self.wp_count,
+            "wp_send": self.wp_send,
+            "wp_max_bytes": self.wp_max_bytes,
+            "wp_min_px": self.wp_min_px,
+            "birthdays": self.birthdays,
+            "bday_minute": self.bday_minute,
+            "bday_message": self.bday_message,
+            "bday_count": self.bday_count,
+            "hoyolab_official": self.hoyolab_official,
+            "hoyolab_birthdays": self.hoyolab_birthdays,
+            "hoyolab_calendars": self.hoyolab_calendars,
+            "hoyolab_specials": self.hoyolab_specials,
+            "hoyolab_wallpapers": self.hoyolab_wallpapers,
+            "hoyolab_uid": self.hoyolab_uid,
+            "hoyolab_interval": self.hoyolab_interval,
+            "index_posts": self.index_posts,
+            "index_ids": list(self.index_ids),
+            "index_pin": self.index_pin,
+            "strict_char": self.strict_char,
+            "gender_overrides": dict(self.gender_overrides),
+            "favorites": dict(self.favorites),
+            "fav_chance": self.fav_chance,
+            "fav_min": self.fav_min,
+            "fav_max": self.fav_max,
+            "max_history": self.max_history,
+            "max_bytes": self.max_bytes,
+            "backup_gist_id": self.backup_gist_id,
+            "backup_gist_file": self.backup_gist_file,
+            "backup_hours": self.backup_hours,
+            "backup_chat_id": self.backup_chat_id,
+        }
 
     def check_telegram(self) -> None:
         if not self.token or not self.chat_id:
@@ -4054,8 +4145,9 @@ ADMIN_MENU_COMMANDS = [
     {"command": "index", "description": "Publish/refresh channel #tag index"},
     {"command": "pause", "description": "Pause scheduled posting"},
     {"command": "resume", "description": "Resume scheduled posting"},
-    {"command": "set", "description": "Live override: /set <key> <value>"},
-    {"command": "config", "description": "Show active config & live overrides"},
+    {"command": "set", "description": "Live override any setting: /set <key> <value>"},
+    {"command": "unset", "description": "Revert one setting to .env: /unset <key>"},
+    {"command": "config", "description": "Interactive config browser & live overrides"},
     {"command": "resetconfig", "description": "Clear live overrides back to .env"},
     {"command": "fav", "description": "Favorites: /fav [add|del] <name> [w]"},
     {"command": "schedule", "description": "View daily schedule, quiet hours & limits"},
@@ -4084,53 +4176,216 @@ _RATING_WORDS = {
 }
 
 
+# Env-only secrets/bootstrap keys (never stored in state.json or Gist/ZIP backups)
+_ENV_ONLY_KEYS = {
+    "telegram_bot_token", "token", "admin_user_id", "admin_ids",
+    "danbooru_login", "danbooru_api_key", "login", "api_key",
+    "github_token", "self_update", "self_update_url", "self_update_sha256",
+    "self_update_hours", "data_dir", "port", "run_mode", "publish",
+    "telegram_api", "danbooru_url", "tz",
+}
+
+# Maps short keys AND exact .env variable names (lowercased) -> canonical override key
+_OVERRIDE_ALIASES: Dict[str, str] = {
+    # Schedule & delivery
+    "interval": "interval", "interval_minutes": "interval",
+    "count": "count", "images_per_run": "count",
+    "schedule_slots": "schedule_slots", "slots": "schedule_slots",
+    "quiet_hours": "quiet_hours",
+    "daily_limit": "daily_limit", "daily_post_limit": "daily_limit",
+    "missed_slot_policy": "missed_slot_policy",
+    "send_as": "send_as",
+    "approval_mode": "approval_mode", "approval": "approval_mode",
+    "chat_id": "chat_id", "telegram_chat_id": "chat_id",
+    "max_mb": "max_mb",
+    "max_history": "max_history",
+    # Focus & discovery
+    "bot_preset": "bot_preset", "preset": "bot_preset",
+    "series_tags": "series_tags", "series": "series_tags",
+    "search_tags": "search_tags",
+    "default_hashtags": "default_hashtags",
+    "extra_hashtags": "extra_hashtags", "hashtags": "extra_hashtags",
+    "active_profile": "active_profile", "profile": "active_profile",
+    "discover_max_chars": "discover_max_chars",
+    "characters": "characters", "only_chars": "characters",
+    "character_tags": "character_tags",
+    "strict_char": "strict_char", "strict_character": "strict_char",
+    # Filters & quality
+    "rating": "rating", "ratings": "rating",
+    "min_score": "min_score",
+    "min_posts": "min_posts",
+    "require_tags": "require_tags", "require": "require_tags",
+    "exclude_tags": "exclude_tags", "exclude": "exclude_tags",
+    "min_aspect": "min_aspect",
+    "max_aspect": "max_aspect",
+    "score_weight": "score_weight", "score_power": "score_weight",
+    "artist_credit": "artist_credit",
+    # Gender & favorites
+    "gender": "gender",
+    "female_chance": "female_chance",
+    "male_chance": "male_chance",
+    "max_streak": "max_streak", "gender_max_streak": "max_streak",
+    "gender_overrides": "gender_overrides",
+    "favorites": "favorites",
+    "fav_chance": "fav_chance", "favorites_chance": "fav_chance",
+    "fav_min": "fav_min", "favorites_min": "fav_min",
+    "fav_max": "fav_max", "favorites_max": "fav_max",
+    # Wallpapers
+    "wp_per_day": "wp_per_day", "wallpaper_per_day": "wp_per_day",
+    "wp_hour": "wp_hour", "wallpaper_hour": "wp_hour",
+    "wp_type": "wp_type", "wallpaper_type": "wp_type",
+    "wp_count": "wp_count", "wallpaper_count": "wp_count",
+    "wp_send": "wp_send", "wallpaper_send": "wp_send",
+    "wp_max_mb": "wp_max_mb", "wallpaper_max_mb": "wp_max_mb",
+    "wp_min_px": "wp_min_px", "wallpaper_min_px": "wp_min_px",
+    # Birthdays & HoYoLAB
+    "birthdays": "birthdays",
+    "bday_hour": "bday_hour", "birthday_hour": "bday_hour",
+    "bday_message": "bday_message", "birthday_message": "bday_message",
+    "bday_count": "bday_count", "birthday_images": "bday_count",
+    "custom_birthdays": "custom_birthdays",
+    "hoyolab_official": "hoyolab_official",
+    "hoyolab_birthdays": "hoyolab_birthdays",
+    "hoyolab_calendars": "hoyolab_calendars",
+    "hoyolab_specials": "hoyolab_specials",
+    "hoyolab_wallpapers": "hoyolab_wallpapers",
+    "hoyolab_uid": "hoyolab_uid",
+    "hoyolab_interval": "hoyolab_interval", "hoyolab_interval_minutes": "hoyolab_interval",
+    # Index & Backups
+    "index_posts": "index_posts",
+    "index_ids": "index_ids", "index_message_ids": "index_ids",
+    "index_pin": "index_pin",
+    "backup_hours": "backup_hours", "backup_interval_hours": "backup_hours",
+    "backup_chat_id": "backup_chat_id",
+    "backup_gist_id": "backup_gist_id",
+    "backup_gist_file": "backup_gist_file",
+}
+
+_WAKE_TRIGGER_KEYS = {
+    "interval", "schedule_slots", "quiet_hours", "wp_per_day", "wp_hour",
+    "birthdays", "bday_hour", "hoyolab_official", "hoyolab_interval", "backup_hours",
+}
+
+_BOOL_OVERRIDE_MAP: Dict[str, str] = {
+    "strict_char": "strict_char",
+    "artist_credit": "artist_credit",
+    "birthdays": "birthdays",
+    "hoyolab_official": "hoyolab_official",
+    "hoyolab_birthdays": "hoyolab_birthdays",
+    "hoyolab_calendars": "hoyolab_calendars",
+    "hoyolab_specials": "hoyolab_specials",
+    "hoyolab_wallpapers": "hoyolab_wallpapers",
+    "index_posts": "index_posts",
+    "index_pin": "index_pin",
+}
+
+_INT_OVERRIDE_SPECS: Dict[str, Tuple[str, int, int]] = {
+    "interval": ("interval", 1, 1440),
+    "count": ("count", 1, 10),
+    "daily_limit": ("daily_limit", 0, 500),
+    "max_history": ("max_history", 1000, 500000),
+    "discover_max_chars": ("discover_max_chars", 5, 300),
+    "min_score": ("min_score", -1000, 100000),
+    "min_posts": ("min_posts", 0, 1000000),
+    "female_chance": ("female_chance", 0, 100),
+    "max_streak": ("gender_max_streak", 0, 100),
+    "fav_chance": ("fav_chance", 0, 100),
+    "fav_min": ("fav_min", 0, 10),
+    "fav_max": ("fav_max", 0, 10),
+    "wp_per_day": ("wp_per_day", 0, 6),
+    "wp_count": ("wp_count", 1, 5),
+    "wp_min_px": ("wp_min_px", 0, 20000),
+    "bday_count": ("bday_count", 1, 10),
+    "hoyolab_interval": ("hoyolab_interval", 5, 1440),
+}
+
+_FLOAT_OVERRIDE_SPECS: Dict[str, Tuple[str, float, float]] = {
+    "min_aspect": ("min_aspect", 0.05, 20.0),
+    "max_aspect": ("max_aspect", 0.05, 20.0),
+    "score_weight": ("score_power", 0.0, 10.0),
+    "backup_hours": ("backup_hours", 0.0, 720.0),
+}
+
+_CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "missed_slot_policy": ("missed_slot_policy", ("skip", "latest", "catchup")),
+    "send_as": ("send_as", ("photo", "document")),
+    "approval_mode": ("approval_mode", ("auto", "manual")),
+    "bot_preset": ("bot_preset", ("genshin", "series", "tags", "all", "characters")),
+    "gender": ("gender", ("random", "female", "male", "any")),
+    "wp_type": ("wp_type", ("pc", "mobile")),
+    "wp_send": ("wp_send", ("both", "document")),
+}
+
+_SET_CATEGORY_KEYS: Dict[str, List[str]] = {
+    "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
+    "focus": ["bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "character_tags", "strict_char"],
+    "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
+    "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
+    "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px"],
+    "events": ["birthdays", "bday_hour", "bday_message", "bday_count", "custom_birthdays", "hoyolab_official", "hoyolab_birthdays", "hoyolab_calendars", "hoyolab_specials", "hoyolab_wallpapers", "hoyolab_uid", "hoyolab_interval"],
+    "system": ["index_posts", "index_ids", "index_pin", "backup_hours", "backup_chat_id", "backup_gist_id", "backup_gist_file"],
+}
+
+
 def apply_state_overrides(cfg: Config, state: State) -> None:
-    """Apply persisted live /set overrides and /fav changes from state.json onto cfg."""
+    """Restore base .env values, then apply all persisted live overrides from state.json onto cfg."""
+    base = getattr(cfg, "_base_env", None)
+    if isinstance(base, dict):
+        for attr, val in base.items():
+            if isinstance(val, (list, dict, set)):
+                setattr(cfg, attr, copy.deepcopy(val))
+            else:
+                setattr(cfg, attr, val)
+        cfg.max_attempts = cfg.count * 10
+    else:
+        base_f = getattr(cfg, "_base_focus", None)
+        if isinstance(base_f, dict):
+            cfg.bot_preset = str(base_f["bot_preset"])
+            cfg.series_tags = list(base_f["series_tags"])
+            cfg.search_tags = list(base_f["search_tags"])
+            cfg.default_hashtags = str(base_f["default_hashtags"])
+
+    # 1. Focus block (/focus command)
+    foc = state.get("focus")
+    if isinstance(foc, dict) and foc:
+        if foc.get("bot_preset") in ("genshin", "series", "tags", "all", "characters"):
+            cfg.bot_preset = str(foc["bot_preset"])
+        if isinstance(foc.get("series_tags"), list):
+            cfg.series_tags = [_norm_tag(str(t)) for t in foc["series_tags"] if str(t).strip()]
+        if isinstance(foc.get("search_tags"), list):
+            cfg.search_tags = [str(t).strip() for t in foc["search_tags"] if str(t).strip()]
+        if "default_hashtags" in foc and isinstance(foc.get("default_hashtags"), str):
+            cfg.default_hashtags = str(foc["default_hashtags"])
+        elif cfg.series_tags:
+            cfg.default_hashtags = " ".join(h for h in (_tag_to_hashtag(s) for s in cfg.series_tags) if h)
+
+    # 2. General /set overrides
     ov = state.get("overrides")
     if isinstance(ov, dict):
-        if "interval" in ov:
-            try:
-                cfg.interval = max(1, min(24 * 60, int(ov["interval"])))
-            except (TypeError, ValueError):
-                pass
-        if "count" in ov:
-            try:
-                cfg.count = max(1, min(10, int(ov["count"])))
-                cfg.max_attempts = cfg.count * 10
-            except (TypeError, ValueError):
-                pass
-        if "min_score" in ov:
-            try:
-                cfg.min_score = max(-1000, int(ov["min_score"]))
-            except (TypeError, ValueError):
-                pass
-        if "gender" in ov and str(ov["gender"]).lower() in ("random", "female", "male", "any"):
-            cfg.gender = str(ov["gender"]).lower()
-        if "female_chance" in ov:
-            try:
-                cfg.female_chance = max(0, min(100, int(ov["female_chance"])))
-            except (TypeError, ValueError):
-                pass
-        if "max_streak" in ov:
-            try:
-                cfg.gender_max_streak = max(0, min(100, int(ov["max_streak"])))
-            except (TypeError, ValueError):
-                pass
-        if "fav_chance" in ov:
-            try:
-                cfg.fav_chance = max(0, min(100, int(ov["fav_chance"])))
-            except (TypeError, ValueError):
-                pass
-        if "fav_min" in ov:
-            try:
-                cfg.fav_min = max(0, min(10, int(ov["fav_min"])))
-            except (TypeError, ValueError):
-                pass
-        if "fav_max" in ov:
-            try:
-                cfg.fav_max = max(0, min(10, int(ov["fav_max"])))
-            except (TypeError, ValueError):
-                pass
+        for k, (attr, lo, hi) in _INT_OVERRIDE_SPECS.items():
+            if k in ov:
+                try:
+                    setattr(cfg, attr, max(lo, min(hi, int(ov[k]))))
+                except (TypeError, ValueError):
+                    pass
+        for k, (attr, lo, hi) in _FLOAT_OVERRIDE_SPECS.items():
+            if k in ov:
+                try:
+                    setattr(cfg, attr, max(lo, min(hi, float(ov[k]))))
+                except (TypeError, ValueError):
+                    pass
+        for k, attr in _BOOL_OVERRIDE_MAP.items():
+            if k in ov:
+                if isinstance(ov[k], bool):
+                    setattr(cfg, attr, ov[k])
+                else:
+                    pb = _parse_bool_str(str(ov[k]))
+                    if pb is not None:
+                        setattr(cfg, attr, pb)
+        for k, (attr, choices) in _CHOICE_OVERRIDE_SPECS.items():
+            if k in ov and str(ov[k]).strip().lower() in choices:
+                setattr(cfg, attr, str(ov[k]).strip().lower())
+
         if "rating" in ov:
             raw_r = str(ov["rating"]).strip().lower()
             if raw_r in ("any", "all"):
@@ -4143,6 +4398,100 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
                         parsed.append(tok)
                 if parsed:
                     cfg.ratings = parsed
+        if "schedule_slots" in ov:
+            cfg.schedule_slots = parse_schedule_slots(str(ov["schedule_slots"] or ""))
+        if "quiet_hours" in ov:
+            cfg.quiet_hours = parse_quiet_hours(str(ov["quiet_hours"] or ""))
+        if "chat_id" in ov and str(ov["chat_id"]).strip():
+            cfg.chat_id = str(ov["chat_id"]).strip()
+        if "max_mb" in ov:
+            try:
+                mb = max(0.1, min(50.0, float(ov["max_mb"])))
+                cfg.max_bytes = int(mb * 1024 * 1024)
+            except (TypeError, ValueError):
+                pass
+        if "wp_max_mb" in ov:
+            try:
+                wmb = max(0.5, min(50.0, float(ov["wp_max_mb"])))
+                cfg.wp_max_bytes = int(wmb * 1024 * 1024)
+            except (TypeError, ValueError):
+                pass
+        if "wp_hour" in ov:
+            wm = _parse_clock_str(str(ov["wp_hour"]))
+            if wm is not None:
+                cfg.wp_minute = wm
+        if "bday_hour" in ov:
+            bm = _parse_clock_str(str(ov["bday_hour"]))
+            if bm is not None:
+                cfg.bday_minute = bm
+        if "bday_message" in ov and isinstance(ov["bday_message"], str) and ov["bday_message"].strip():
+            cfg.bday_message = ov["bday_message"].strip()
+        if "custom_birthdays" in ov:
+            cfg.custom_birthdays = parse_custom_birthdays(str(ov["custom_birthdays"] or ""))
+        if "series_tags" in ov:
+            raw_st = ov["series_tags"]
+            if isinstance(raw_st, list):
+                cfg.series_tags = [_norm_tag(str(t)) for t in raw_st if str(t).strip()]
+            else:
+                cfg.series_tags = [_norm_tag(t) for t in re.split(r"[,;\n]+", str(raw_st or "")) if t.strip()]
+        if "search_tags" in ov:
+            raw_qt = ov["search_tags"]
+            if isinstance(raw_qt, list):
+                cfg.search_tags = [str(t).strip() for t in raw_qt if str(t).strip()]
+            else:
+                cfg.search_tags = [t.strip() for t in re.split(r"[,;\n]+", str(raw_qt or "")) if t.strip()]
+        if "default_hashtags" in ov:
+            raw_dh = str(ov["default_hashtags"] or "").strip()
+            cfg.default_hashtags = "" if raw_dh.lower() == "none" else (
+                " ".join(t if t.startswith("#") else "#" + t for t in raw_dh.split()) if raw_dh else ""
+            )
+        if "extra_hashtags" in ov:
+            raw_eh = str(ov["extra_hashtags"] or "").strip()
+            cfg.hashtags = "" if raw_eh.lower() == "none" else raw_eh
+        if "characters" in ov:
+            raw_ch = str(ov["characters"] or "").strip()
+            cfg.only_chars = [] if (not raw_ch or raw_ch.lower() == "none") else [c.strip() for c in raw_ch.split(",") if c.strip()]
+        if "character_tags" in ov:
+            raw_ct = str(ov["character_tags"] or "").strip()
+            cfg.base_alias_text = "" if raw_ct.lower() == "none" else raw_ct
+        if "require_tags" in ov:
+            raw_rq = str(ov["require_tags"] or "").strip()
+            if not raw_rq or raw_rq.lower() == "none":
+                cfg.require = set()
+            else:
+                toks = [t.strip().lower().replace(" ", "_") for t in raw_rq.split(",") if t.strip()]
+                cfg.require = {t for t in toks if not t.startswith("-") and ":" not in t}
+        if "exclude_tags" in ov:
+            raw_ex = str(ov["exclude_tags"] or "").strip()
+            if not raw_ex or raw_ex.lower() == "none":
+                cfg.exclude = set()
+            else:
+                cfg.exclude = {t.strip().lower().replace(" ", "_") for t in raw_ex.split(",") if t.strip()}
+        if "gender_overrides" in ov:
+            raw_go = str(ov["gender_overrides"] or "").strip()
+            cfg.gender_overrides = {} if (not raw_go or raw_go.lower() == "none") else parse_gender_overrides(raw_go)
+        if "hoyolab_uid" in ov and str(ov["hoyolab_uid"]).strip():
+            cfg.hoyolab_uid = str(ov["hoyolab_uid"]).strip()
+        if "index_ids" in ov:
+            raw_ii = str(ov["index_ids"] or "").strip()
+            cfg.index_ids = [] if (not raw_ii or raw_ii.lower() == "none") else [int(x) for x in re.findall(r"\d+", raw_ii)]
+        if "backup_chat_id" in ov:
+            raw_bc = str(ov["backup_chat_id"] or "").strip()
+            cfg.backup_chat_id = "" if raw_bc.lower() == "none" else raw_bc
+        if "backup_gist_id" in ov:
+            raw_bg = str(ov["backup_gist_id"] or "").strip()
+            cfg.backup_gist_id = "" if raw_bg.lower() == "none" else raw_bg.rstrip("/").rsplit("/", 1)[-1]
+        if "backup_gist_file" in ov and str(ov["backup_gist_file"]).strip():
+            cfg.backup_gist_file = str(ov["backup_gist_file"]).strip()
+
+    # Derived invariants
+    cfg.max_attempts = cfg.count * 10
+    if cfg.send_as == "photo":
+        cfg.max_bytes = min(cfg.max_bytes, 10 * 1024 * 1024)
+    if cfg.max_aspect < cfg.min_aspect:
+        cfg.max_aspect = cfg.min_aspect
+
+    # 3. Dedicated state sections (/fav, /char, /setprofile)
     fav_ov = state.get("favorites_override")
     if isinstance(fav_ov, dict):
         cfg.favorites = {str(k).lower(): max(0.0, float(v)) for k, v in fav_ov.items()}
@@ -4160,92 +4509,267 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
     ap = state.get("active_profile")
     if isinstance(ap, str) and ap.strip():
         cfg.active_profile = ap.strip().lower()
-    ov = state.get("overrides")
-    if isinstance(ov, dict) and ov.get("approval_mode") in ("auto", "manual"):
-        cfg.approval_mode = str(ov["approval_mode"])
-    base_f = getattr(cfg, "_base_focus", None)
-    if isinstance(base_f, dict):
-        cfg.bot_preset = str(base_f["bot_preset"])
-        cfg.series_tags = list(base_f["series_tags"])
-        cfg.search_tags = list(base_f["search_tags"])
-        cfg.default_hashtags = str(base_f["default_hashtags"])
-    foc = state.get("focus")
-    if isinstance(foc, dict) and foc:
-        if foc.get("bot_preset") in ("genshin", "series", "tags", "all", "characters"):
-            cfg.bot_preset = str(foc["bot_preset"])
-        if isinstance(foc.get("series_tags"), list):
-            cfg.series_tags = [_norm_tag(str(t)) for t in foc["series_tags"] if str(t).strip()]
-        if isinstance(foc.get("search_tags"), list):
-            cfg.search_tags = [str(t).strip() for t in foc["search_tags"] if str(t).strip()]
-        if "default_hashtags" in foc and isinstance(foc.get("default_hashtags"), str):
-            cfg.default_hashtags = str(foc["default_hashtags"])
-        elif cfg.series_tags:
-            cfg.default_hashtags = " ".join(h for h in (_tag_to_hashtag(s) for s in cfg.series_tags) if h)
 
 
 def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool, str]:
-    k = key.strip().lower()
-    v = value.strip().lower()
+    raw_k = key.strip().lower()
+    raw_v = value.strip()
+    v_low = raw_v.lower()
+
+    if raw_k in _ENV_ONLY_KEYS:
+        return False, (
+            f"<code>{html.escape(key.strip())}</code> is an env-only secret/bootstrap setting "
+            f"(never stored in <code>state.json</code> or backups). Change it in your host environment/<code>.env</code>."
+        )
+
+    k = _OVERRIDE_ALIASES.get(raw_k)
+    if not k:
+        cats = ", ".join(_SET_CATEGORY_KEYS.keys())
+        return False, f"Unknown setting <code>{html.escape(key.strip())}</code>. Browse all settings with <code>/config</code> or <code>/set &lt;category&gt;</code> ({cats})."
+
+    # Dedicated state-backed settings kept in sync with /setprofile and /fav
+    if k == "active_profile":
+        profs = get_profiles(state)
+        if v_low not in profs:
+            return False, f"Unknown profile <code>{html.escape(v_low)}</code>. Available: {', '.join(sorted(profs.keys()))}"
+        state.set("active_profile", v_low)
+        apply_state_overrides(cfg, state)
+        return True, f"Updated <b>active_profile</b> → <code>{html.escape(v_low)}</code>"
+
+    if k == "favorites":
+        if v_low in ("none", "clear", "empty"):
+            state.set("favorites_override", {})
+            apply_state_overrides(cfg, state)
+            return True, "Cleared <b>favorites</b> → <code>(none)</code>"
+        parsed_fav = parse_favorites(raw_v)
+        if not parsed_fav:
+            return False, "favorites format: <code>furina=3, nahida=2</code> (or <code>none</code>)"
+        state.set("favorites_override", parsed_fav)
+        apply_state_overrides(cfg, state)
+        return True, f"Updated <b>favorites</b> → <code>{len(parsed_fav)} character(s)</code>"
+
     ov = dict(state.get("overrides") or {})
-    if k == "interval":
-        if not v.isdigit() or not (1 <= int(v) <= 1440):
-            return False, "interval must be 1..1440 (minutes)"
-        ov["interval"] = int(v)
-    elif k == "count":
-        if not v.isdigit() or not (1 <= int(v) <= 10):
-            return False, "count must be 1..10"
-        ov["count"] = int(v)
-    elif k == "min_score":
+    display_val = raw_v
+    extra_note = ""
+
+    if k == "male_chance":
         try:
-            n = int(v)
+            n = int(v_low)
         except ValueError:
-            return False, "min_score must be an integer"
-        ov["min_score"] = n
-    elif k == "gender":
-        if v not in ("random", "female", "male", "any"):
-            return False, "gender must be: random, female, male, or any"
-        ov["gender"] = v
-    elif k in ("female_chance", "male_chance"):
-        if not v.isdigit() or not (0 <= int(v) <= 100):
-            return False, f"{k} must be 0..100"
-        ov["female_chance"] = int(v) if k == "female_chance" else (100 - int(v))
-    elif k == "max_streak":
-        if not v.isdigit() or not (0 <= int(v) <= 100):
-            return False, "max_streak must be 0..100 (0 = no cap)"
-        ov["max_streak"] = int(v)
-    elif k == "fav_chance":
-        if not v.isdigit() or not (0 <= int(v) <= 100):
-            return False, "fav_chance must be 0..100 (%)"
-        ov["fav_chance"] = int(v)
-    elif k == "fav_min":
-        if not v.isdigit() or not (0 <= int(v) <= 10):
-            return False, "fav_min must be 0..10"
-        ov["fav_min"] = int(v)
-    elif k in ("approval", "approval_mode"):
-        if v not in ("auto", "manual"):
-            return False, "approval_mode must be 'auto' or 'manual'"
-        ov["approval_mode"] = v
-    elif k == "fav_max":
-        if not v.isdigit() or not (0 <= int(v) <= 10):
-            return False, "fav_max must be 0..10"
-        ov["fav_max"] = int(v)
+            return False, "male_chance must be an integer 0..100"
+        if not (0 <= n <= 100):
+            return False, "male_chance must be 0..100"
+        ov["female_chance"] = 100 - n
+        k = "female_chance"
+        display_val = f"{100 - n}% female ({n}% male)"
+    elif k in _INT_OVERRIDE_SPECS:
+        _, lo, hi = _INT_OVERRIDE_SPECS[k]
+        try:
+            n = int(v_low)
+        except ValueError:
+            return False, f"{k} must be an integer ({lo}..{hi})"
+        if not (lo <= n <= hi):
+            return False, f"{k} must be between {lo} and {hi}"
+        ov[k] = n
+        display_val = str(n)
+    elif k in _FLOAT_OVERRIDE_SPECS:
+        _, lo, hi = _FLOAT_OVERRIDE_SPECS[k]
+        try:
+            fv = float(v_low)
+        except ValueError:
+            return False, f"{k} must be a number ({lo:g}..{hi:g})"
+        if not (lo <= fv <= hi):
+            return False, f"{k} must be between {lo:g} and {hi:g}"
+        ov[k] = fv
+        display_val = f"{fv:g}"
+    elif k in _BOOL_OVERRIDE_MAP:
+        pb = _parse_bool_str(v_low)
+        if pb is None:
+            return False, f"{k} must be on/off (or true/false, 1/0)"
+        ov[k] = pb
+        display_val = "ON" if pb else "OFF"
+    elif k in _CHOICE_OVERRIDE_SPECS:
+        _, choices = _CHOICE_OVERRIDE_SPECS[k]
+        if v_low not in choices:
+            return False, f"{k} must be one of: {', '.join(choices)}"
+        ov[k] = v_low
+        display_val = v_low
     elif k == "rating":
-        if v in ("any", "all"):
+        if v_low in ("any", "all"):
             ov["rating"] = "any"
+            display_val = "any"
         else:
             parsed: List[str] = []
-            for tok in re.split(r"[,\s]+", v):
+            for tok in re.split(r"[,\s]+", v_low):
                 tok = _RATING_WORDS.get(tok, tok)
                 if tok in ("g", "s", "q", "e") and tok not in parsed:
                     parsed.append(tok)
             if not parsed:
                 return False, "rating must be g, s, q, e (comma-separated) or any"
             ov["rating"] = ",".join(parsed)
+            display_val = ov["rating"]
+    elif k == "schedule_slots":
+        if v_low in ("none", "clear", "off"):
+            ov["schedule_slots"] = ""
+            display_val = "(disabled — using interval)"
+        else:
+            parsed_slots = parse_schedule_slots(raw_v)
+            if not parsed_slots:
+                return False, "schedule_slots format: <code>08:00=default:5, 20:00=highres:3</code> (or <code>none</code>)"
+            ov["schedule_slots"] = raw_v
+            display_val = ", ".join(f"{s['time']}={s['profile']}" + (f":{s['count']}" if s['count'] else "") for s in parsed_slots)
+    elif k == "quiet_hours":
+        if v_low in ("none", "clear", "off"):
+            ov["quiet_hours"] = ""
+            display_val = "(disabled)"
+        else:
+            qh = parse_quiet_hours(raw_v)
+            if not qh:
+                return False, "quiet_hours format: <code>23:00-07:00</code> (or <code>none</code>)"
+            ov["quiet_hours"] = f"{_fmt_clock(qh[0])}-{_fmt_clock(qh[1])}"
+            display_val = ov["quiet_hours"]
+    elif k in ("wp_hour", "bday_hour"):
+        mins = _parse_clock_str(raw_v)
+        if mins is None:
+            return False, f"{k} must be a valid time like <code>09:00</code>, <code>8am</code>, or <code>21:30</code>"
+        ov[k] = _fmt_clock(mins)
+        display_val = ov[k]
+    elif k in ("max_mb", "wp_max_mb"):
+        lo = 0.1 if k == "max_mb" else 0.5
+        try:
+            fv = float(v_low)
+        except ValueError:
+            return False, f"{k} must be a number ({lo:g}..50)"
+        if not (lo <= fv <= 50.0):
+            return False, f"{k} must be between {lo:g} and 50 MB"
+        ov[k] = fv
+        display_val = f"{fv:g} MB"
+    elif k == "chat_id":
+        if not raw_v or (not raw_v.startswith("@") and not re.fullmatch(r"-?\d+", raw_v)):
+            return False, "chat_id must be a @channel username or numeric chat ID (e.g. <code>-1001234567890</code>)"
+        ov["chat_id"] = raw_v
+        SESSION_STATS["chat_name"] = ""
+        display_val = raw_v
+    elif k in ("series_tags", "search_tags"):
+        if v_low in ("none", "clear", "empty"):
+            ov[k] = []
+            display_val = "(none)"
+        else:
+            items = [_norm_tag(t) for t in re.split(r"[,;\n]+", raw_v) if t.strip()] if k == "series_tags" else [t.strip() for t in re.split(r"[,;\n]+", raw_v) if t.strip()]
+            ov[k] = items
+            display_val = ", ".join(items)
+        if k == "series_tags":
+            extra_note = "\nTip: run <code>/refreshchars</code> to rebuild the character pool for the new series."
+    elif k in ("default_hashtags", "extra_hashtags"):
+        if v_low in ("none", "clear", "empty"):
+            ov[k] = ""
+            display_val = "(none)"
+        else:
+            ov[k] = raw_v
+            display_val = raw_v
+    elif k in ("characters", "character_tags", "require_tags", "exclude_tags", "backup_chat_id", "backup_gist_id"):
+        if v_low in ("none", "clear", "empty"):
+            ov[k] = ""
+            display_val = "(none)"
+        else:
+            ov[k] = raw_v
+            display_val = raw_v
+    elif k == "gender_overrides":
+        if v_low in ("none", "clear", "empty"):
+            ov["gender_overrides"] = ""
+            display_val = "(none)"
+        else:
+            parsed_go = parse_gender_overrides(raw_v)
+            if not parsed_go:
+                return False, "gender_overrides format: <code>venti=male, klee=female</code> (or <code>none</code>)"
+            ov["gender_overrides"] = raw_v
+            display_val = ", ".join(f"{ck}={cv}" for ck, cv in sorted(parsed_go.items()))
+    elif k == "custom_birthdays":
+        if v_low in ("none", "clear", "empty"):
+            ov["custom_birthdays"] = ""
+            display_val = "(none)"
+        else:
+            parsed_cb = parse_custom_birthdays(raw_v)
+            if not parsed_cb:
+                return False, "custom_birthdays format: <code>Rem=02-02, Frieren=05-14</code> (or <code>none</code>)"
+            ov["custom_birthdays"] = raw_v
+            display_val = f"{len(parsed_cb)} birthday(s)"
+    elif k == "bday_message":
+        if not raw_v:
+            return False, "bday_message cannot be empty"
+        ov["bday_message"] = raw_v
+        display_val = raw_v
+    elif k == "hoyolab_uid":
+        if not raw_v.isdigit():
+            return False, "hoyolab_uid must be a numeric HoYoLAB UID"
+        ov["hoyolab_uid"] = raw_v
+        display_val = raw_v
+    elif k == "index_ids":
+        if v_low in ("none", "clear", "empty"):
+            ov["index_ids"] = ""
+            display_val = "(none)"
+        else:
+            nums = re.findall(r"\d+", raw_v)
+            if not nums:
+                return False, "index_ids must be comma-separated message IDs (or <code>none</code>)"
+            ov["index_ids"] = ",".join(nums)
+            display_val = ov["index_ids"]
+    elif k == "backup_gist_file":
+        if not raw_v or "/" in raw_v or "\\" in raw_v:
+            return False, "backup_gist_file must be a plain filename like <code>bot_backup.json</code>"
+        ov["backup_gist_file"] = raw_v
+        display_val = raw_v
     else:
-        return False, "Allowed keys: interval, count, rating, gender, female_chance, male_chance, max_streak, min_score, fav_chance, fav_min, fav_max, approval_mode"
+        return False, f"Unsupported setting: <code>{html.escape(k)}</code>"
+
     state.set("overrides", ov)
     apply_state_overrides(cfg, state)
-    return True, f"Updated <b>{html.escape(k)}</b> → <code>{html.escape(str(ov.get(k, ov.get('female_chance', v))))}</code>"
+    if k in _WAKE_TRIGGER_KEYS:
+        WAKE.set()
+    return True, f"Updated <b>{html.escape(k)}</b> → <code>{html.escape(display_val)}</code>{extra_note}"
+
+
+def _unset_override(cfg: Config, state: State, key: str) -> Tuple[bool, str]:
+    raw_k = key.strip().lower()
+    if raw_k in _ENV_ONLY_KEYS:
+        return False, f"<code>{html.escape(key.strip())}</code> is env-only and has no live override."
+    k = _OVERRIDE_ALIASES.get(raw_k)
+    if not k:
+        return False, f"Unknown setting <code>{html.escape(key.strip())}</code>."
+    if k == "male_chance":
+        k = "female_chance"
+
+    changed = False
+    if k == "active_profile":
+        if state.get("active_profile") is not None:
+            state.set("active_profile", None)
+            changed = True
+    elif k == "favorites":
+        if state.get("favorites_override") is not None:
+            state.set("favorites_override", None)
+            changed = True
+    else:
+        ov = dict(state.get("overrides") or {})
+        if k in ov:
+            ov.pop(k, None)
+            state.set("overrides", ov)
+            changed = True
+        if k in ("bot_preset", "series_tags", "search_tags", "default_hashtags"):
+            foc = dict(state.get("focus") or {})
+            if k in foc:
+                foc.pop(k, None)
+                state.set("focus", foc)
+                changed = True
+
+    if not changed:
+        return False, f"<code>{html.escape(k)}</code> has no active live override (already using <code>.env</code>)."
+
+    if k == "chat_id":
+        SESSION_STATS["chat_name"] = ""
+    apply_state_overrides(cfg, state)
+    if k in _WAKE_TRIGGER_KEYS:
+        WAKE.set()
+    return True, f"Reverted <b>{html.escape(k)}</b> back to <code>.env</code> default."
 
 
 def _char_pool_counts(cfg: Config) -> Tuple[int, int, int]:
@@ -4387,30 +4911,219 @@ def build_dashboard(cfg: Config, hist: History, state: State, banner: str = "") 
     return "\n".join(lines), keyboard
 
 
-def _build_config_view(cfg: Config, state: State) -> str:
-    ov = state.get("overrides") or {}
-    ov_keys = set(ov.keys()) if isinstance(ov, dict) else set()
+_CONFIG_TABS = [
+    ("schedule", "📅 Schedule"),
+    ("focus", "🎯 Focus"),
+    ("filters", "🔍 Filters"),
+    ("gender", "🎲 Gender"),
+    ("wallpaper", "🖼 Wallpaper"),
+    ("events", "🎂 Events"),
+    ("system", "🛠 System"),
+    ("overrides", "⚡ Live"),
+]
 
-    def _mark(k: str) -> str:
+
+def _config_keyboard(active: str = "") -> dict:
+    def _btn(sec: str, label: str) -> dict:
+        return {"text": f"{label} ✓" if active == sec else label, "callback_data": f"cfg:{sec}"}
+    return {
+        "inline_keyboard": [
+            [_btn("schedule", "📅 Schedule"), _btn("focus", "🎯 Focus"), _btn("filters", "🔍 Filters")],
+            [_btn("gender", "🎲 Gender"), _btn("wallpaper", "🖼 Wallpaper"), _btn("events", "🎂 Events")],
+            [_btn("system", "🛠 System"), _btn("overrides", "⚡ Live Overrides")],
+        ]
+    }
+
+
+def _active_override_keys(state: State) -> Set[str]:
+    ov = state.get("overrides") or {}
+    keys = set(ov.keys()) if isinstance(ov, dict) else set()
+    foc = state.get("focus") or {}
+    if isinstance(foc, dict) and foc:
+        for fk in ("bot_preset", "series_tags", "search_tags", "default_hashtags"):
+            if fk in foc:
+                keys.add(fk)
+    if state.get("active_profile"):
+        keys.add("active_profile")
+    if state.get("favorites_override") is not None:
+        keys.add("favorites")
+    return keys
+
+
+def _build_config_view(cfg: Config, state: State, section: str = "overview") -> Tuple[str, dict]:
+    sec = (section or "overview").strip().lower()
+    if sec in ("sched", "delivery"):
+        sec = "schedule"
+    elif sec in ("filter", "quality", "tags"):
+        sec = "filters"
+    elif sec in ("fav", "favs", "favorites"):
+        sec = "gender"
+    elif sec in ("wp", "wallpapers"):
+        sec = "wallpaper"
+    elif sec in ("event", "bday", "birthdays", "hoyolab"):
+        sec = "events"
+    elif sec in ("sys", "backup", "backups", "index"):
+        sec = "system"
+    elif sec in ("live", "ov"):
+        sec = "overrides"
+
+    ov_keys = _active_override_keys(state)
+    def _m(k: str) -> str:
         return " <i>(live)</i>" if k in ov_keys else ""
+    def _b(v: bool) -> str:
+        return "ON" if v else "OFF"
+    def _e(v: object) -> str:
+        return html.escape(str(v))
 
     ratings_txt = ",".join(cfg.ratings) if cfg.ratings else "any"
-    return "\n".join([
-        "⚙️ <b>Active Configuration</b>",
-        "",
-        f"• <code>interval</code>: <b>{cfg.interval}</b> min{_mark('interval')}",
-        f"• <code>count</code>: <b>{cfg.count}</b> images/batch{_mark('count')}",
-        f"• <code>rating</code>: <b>{html.escape(ratings_txt)}</b>{_mark('rating')}",
-        f"• <code>gender</code>: <b>{cfg.gender}</b>{_mark('gender')}",
-        f"• <code>female_chance</code>: <b>{cfg.female_chance}%</b>{_mark('female_chance')}",
-        f"• <code>max_streak</code>: <b>{cfg.gender_max_streak}</b>{_mark('max_streak')}",
-        f"• <code>min_score</code>: <b>{cfg.min_score}</b>{_mark('min_score')}",
-        f"• <code>fav_chance</code>: <b>{cfg.fav_chance}%</b>{_mark('fav_chance')} · <code>fav_min</code>/<code>fav_max</code>: <b>{cfg.fav_min}–{cfg.fav_max}</b>{_mark('fav_min')}{_mark('fav_max')}",
-        f"• <code>self_update</code>: <b>{'ON' if _env_on('SELF_UPDATE') else 'OFF'}</b> ({env_float('SELF_UPDATE_HOURS', 6):g}h)",
-        "",
-        "Change live: <code>/set interval 240</code>",
-        "Revert all: <code>/resetconfig</code>",
-    ])
+    slots_txt = ", ".join(f"{s['time']}={s['profile']}" + (f":{s['count']}" if s['count'] else "") for s in cfg.schedule_slots) if cfg.schedule_slots else "off (interval)"
+    qh_txt = f"{_fmt_clock(cfg.quiet_hours[0])}-{_fmt_clock(cfg.quiet_hours[1])}" if cfg.quiet_hours else "off"
+
+    if sec == "schedule":
+        lines = [
+            "📅 <b>Config · Schedule &amp; Delivery</b>",
+            "",
+            f"• <code>interval</code>: <b>{cfg.interval}</b> min{_m('interval')}",
+            f"• <code>count</code>: <b>{cfg.count}</b> /batch{_m('count')}",
+            f"• <code>schedule_slots</code>: <code>{_e(slots_txt)}</code>{_m('schedule_slots')}",
+            f"• <code>quiet_hours</code>: <b>{_e(qh_txt)}</b>{_m('quiet_hours')}",
+            f"• <code>daily_limit</code>: <b>{cfg.daily_limit or 'unlimited'}</b>{_m('daily_limit')}",
+            f"• <code>missed_slot_policy</code>: <b>{_e(cfg.missed_slot_policy)}</b>{_m('missed_slot_policy')}",
+            f"• <code>send_as</code>: <b>{_e(cfg.send_as)}</b>{_m('send_as')} · <code>max_mb</code>: <b>{cfg.max_bytes / 1048576:g} MB</b>{_m('max_mb')}",
+            f"• <code>approval_mode</code>: <b>{_e(cfg.approval_mode)}</b>{_m('approval_mode')}",
+            f"• <code>chat_id</code>: <code>{_e(cfg.chat_id)}</code>{_m('chat_id')}",
+            f"• <code>max_history</code>: <b>{cfg.max_history:,}</b>{_m('max_history')}",
+            "",
+            "Example: <code>/set quiet_hours 23:00-07:00</code> · <code>/unset quiet_hours</code>",
+        ]
+    elif sec == "focus":
+        st_txt = ", ".join(cfg.series_tags) if cfg.series_tags else "(none)"
+        qt_txt = ", ".join(cfg.search_tags) if cfg.search_tags else "(none)"
+        ch_txt = ", ".join(cfg.only_chars[:8]) + ("..." if len(cfg.only_chars) > 8 else "") if cfg.only_chars else "(all)"
+        lines = [
+            "🎯 <b>Config · Focus &amp; Discovery</b>",
+            "",
+            f"• <code>bot_preset</code>: <b>{_e(cfg.bot_preset)}</b>{_m('bot_preset')}",
+            f"• <code>series_tags</code>: <code>{_e(st_txt)}</code>{_m('series_tags')}",
+            f"• <code>search_tags</code>: <code>{_e(qt_txt)}</code>{_m('search_tags')}",
+            f"• <code>default_hashtags</code>: <code>{_e(cfg.default_hashtags or '(none)')}</code>{_m('default_hashtags')}",
+            f"• <code>extra_hashtags</code>: <code>{_e(cfg.hashtags or '(none)')}</code>{_m('extra_hashtags')}",
+            f"• <code>active_profile</code>: <b>{_e(cfg.active_profile)}</b>{_m('active_profile')}",
+            f"• <code>discover_max_chars</code>: <b>{cfg.discover_max_chars}</b>{_m('discover_max_chars')}",
+            f"• <code>characters</code>: <code>{_e(ch_txt)}</code>{_m('characters')}",
+            f"• <code>strict_char</code>: <b>{_b(cfg.strict_char)}</b>{_m('strict_char')}",
+            f"• <code>character_tags</code>: <b>{'set' if cfg.base_alias_text.strip() else '(none)'}</b>{_m('character_tags')}",
+            "",
+            "Quick switch: <code>/focus series honkai:_star_rail</code> · <code>/set extra_hashtags #anime</code>",
+        ]
+    elif sec == "filters":
+        req_txt = ", ".join(sorted(cfg.require)) if cfg.require else "(none)"
+        exc_txt = ", ".join(sorted(cfg.exclude)[:10]) + ("..." if len(cfg.exclude) > 10 else "") if cfg.exclude else "(none)"
+        lines = [
+            "🔍 <b>Config · Filters &amp; Quality</b>",
+            "",
+            f"• <code>rating</code>: <b>{_e(ratings_txt)}</b>{_m('rating')}",
+            f"• <code>min_score</code>: <b>{cfg.min_score}</b>{_m('min_score')} · <code>min_posts</code>: <b>{cfg.min_posts}</b>{_m('min_posts')}",
+            f"• <code>require_tags</code>: <code>{_e(req_txt)}</code>{_m('require_tags')}",
+            f"• <code>exclude_tags</code>: <code>{_e(exc_txt)}</code>{_m('exclude_tags')}",
+            f"• <code>min_aspect</code> / <code>max_aspect</code>: <b>{cfg.min_aspect:g}–{cfg.max_aspect:g}</b>{_m('min_aspect')}{_m('max_aspect')}",
+            f"• <code>score_weight</code>: <b>{cfg.score_power:g}</b>{_m('score_weight')}",
+            f"• <code>artist_credit</code>: <b>{_b(cfg.artist_credit)}</b>{_m('artist_credit')}",
+            "",
+            "Example: <code>/set min_score 20</code> · <code>/set require_tags solo,highres</code>",
+        ]
+    elif sec == "gender":
+        go_txt = ", ".join(f"{k}={v}" for k, v in sorted(cfg.gender_overrides.items())[:8]) if cfg.gender_overrides else "(none)"
+        lines = [
+            "🎲 <b>Config · Gender &amp; Favorites</b>",
+            "",
+            f"• <code>gender</code>: <b>{_e(cfg.gender)}</b>{_m('gender')}",
+            f"• <code>female_chance</code>: <b>{cfg.female_chance}%</b>{_m('female_chance')} (<code>male_chance</code>: <b>{100 - cfg.female_chance}%</b>)",
+            f"• <code>max_streak</code>: <b>{cfg.gender_max_streak}</b>{_m('max_streak')}",
+            f"• <code>gender_overrides</code>: <code>{_e(go_txt)}</code>{_m('gender_overrides')}",
+            f"• <code>favorites</code>: <b>{len(cfg.favorites)}</b> character(s){_m('favorites')}",
+            f"• <code>fav_chance</code>: <b>{cfg.fav_chance}%</b>{_m('fav_chance')} · <code>fav_min</code>/<code>fav_max</code>: <b>{cfg.fav_min}–{cfg.fav_max}</b>{_m('fav_min')}{_m('fav_max')}",
+            "",
+            "Example: <code>/set female_chance 75</code> · <code>/fav add furina 3</code>",
+        ]
+    elif sec == "wallpaper":
+        lines = [
+            "🖼 <b>Config · Wallpapers</b>",
+            "",
+            f"• <code>wp_per_day</code>: <b>{cfg.wp_per_day}</b>/day{_m('wp_per_day')}",
+            f"• <code>wp_hour</code>: <b>{_fmt_clock(cfg.wp_minute)}</b>{_m('wp_hour')}",
+            f"• <code>wp_type</code>: <b>{_e(cfg.wp_type)}</b>{_m('wp_type')}",
+            f"• <code>wp_count</code>: <b>{cfg.wp_count}</b>{_m('wp_count')}",
+            f"• <code>wp_send</code>: <b>{_e(cfg.wp_send)}</b>{_m('wp_send')}",
+            f"• <code>wp_max_mb</code>: <b>{cfg.wp_max_bytes / 1048576:g} MB</b>{_m('wp_max_mb')}",
+            f"• <code>wp_min_px</code>: <b>{cfg.wp_min_px} px</b>{_m('wp_min_px')}",
+            "",
+            "Example: <code>/set wp_type mobile</code> · <code>/set wp_hour 20:00</code>",
+        ]
+    elif sec == "events":
+        lines = [
+            "🎂 <b>Config · Birthdays &amp; HoYoLAB</b>",
+            "",
+            f"• <code>birthdays</code>: <b>{_b(cfg.birthdays)}</b>{_m('birthdays')} · <code>bday_hour</code>: <b>{_fmt_clock(cfg.bday_minute)}</b>{_m('bday_hour')} · <code>bday_count</code>: <b>{cfg.bday_count}</b>{_m('bday_count')}",
+            f"• <code>bday_message</code>: <code>{_e(cfg.bday_message)}</code>{_m('bday_message')}",
+            f"• <code>custom_birthdays</code>: <b>{len(cfg.custom_birthdays)}</b> custom{_m('custom_birthdays')}",
+            f"• <code>hoyolab_official</code>: <b>{_b(cfg.hoyolab_official)}</b>{_m('hoyolab_official')} · <code>hoyolab_interval</code>: <b>{cfg.hoyolab_interval}m</b>{_m('hoyolab_interval')}",
+            f"• <code>hoyolab_birthdays</code>: <b>{_b(cfg.hoyolab_birthdays)}</b>{_m('hoyolab_birthdays')} · <code>hoyolab_calendars</code>: <b>{_b(cfg.hoyolab_calendars)}</b>{_m('hoyolab_calendars')}",
+            f"• <code>hoyolab_specials</code>: <b>{_b(cfg.hoyolab_specials)}</b>{_m('hoyolab_specials')} · <code>hoyolab_wallpapers</code>: <b>{_b(cfg.hoyolab_wallpapers)}</b>{_m('hoyolab_wallpapers')}",
+            f"• <code>hoyolab_uid</code>: <code>{_e(cfg.hoyolab_uid)}</code>{_m('hoyolab_uid')}",
+            "",
+            "Example: <code>/set birthdays on</code> · <code>/set custom_birthdays Rem=02-02</code>",
+        ]
+    elif sec == "system":
+        ids_txt = ",".join(str(x) for x in cfg.index_ids) if cfg.index_ids else "(auto)"
+        lines = [
+            "🛠 <b>Config · Index, Backups &amp; Env-Only</b>",
+            "",
+            f"• <code>index_posts</code>: <b>{_b(cfg.index_posts)}</b>{_m('index_posts')} · <code>index_pin</code>: <b>{_b(cfg.index_pin)}</b>{_m('index_pin')}",
+            f"• <code>index_ids</code>: <code>{_e(ids_txt)}</code>{_m('index_ids')}",
+            f"• <code>backup_hours</code>: <b>{cfg.backup_hours:g}h</b>{_m('backup_hours')}",
+            f"• <code>backup_chat_id</code>: <code>{_e(cfg.backup_chat_id or '(admin DM)')}</code>{_m('backup_chat_id')}",
+            f"• <code>backup_gist_id</code>: <code>{_e(cfg.backup_gist_id or '(none)')}</code>{_m('backup_gist_id')}",
+            f"• <code>backup_gist_file</code>: <code>{_e(cfg.backup_gist_file)}</code>{_m('backup_gist_file')}",
+            f"• <code>self_update</code> <i>(env-only)</i>: <b>{'ON' if _env_on('SELF_UPDATE') else 'OFF'}</b> ({env_float('SELF_UPDATE_HOURS', 6):g}h)",
+            "",
+            "<i>Secrets/bootstrap keys (tokens, API keys, ADMIN_USER_ID, SELF_UPDATE_URL/SHA256) stay env-only.</i>",
+        ]
+    elif sec == "overrides":
+        ov = state.get("overrides") or {}
+        rows: List[str] = []
+        if isinstance(ov, dict):
+            for ok_k, ok_v in sorted(ov.items()):
+                rows.append(f"• <code>{_e(ok_k)}</code> = <code>{_e(ok_v)}</code>")
+        foc = state.get("focus") or {}
+        if isinstance(foc, dict) and foc:
+            rows.append(f"• <code>focus</code> = <code>{_e(foc.get('bot_preset', ''))}</code>")
+        if state.get("active_profile"):
+            rows.append(f"• <code>active_profile</code> = <code>{_e(state.get('active_profile'))}</code>")
+        if state.get("favorites_override") is not None:
+            rows.append(f"• <code>favorites</code> = <code>{len(cfg.favorites)} char(s)</code>")
+        body = rows if rows else ["<i>No live overrides active — everything is using .env defaults.</i>"]
+        lines = [
+            f"⚡ <b>Live Overrides ({len(ov_keys)})</b>",
+            "",
+            *body,
+            "",
+            "Revert one: <code>/unset &lt;key&gt;</code> · Revert all: <code>/resetconfig</code>",
+        ]
+    else:
+        lines = [
+            f"⚙️ <b>Active Configuration</b> · <b>{len(ov_keys)}</b> live override(s)",
+            "",
+            f"• Focus: <b>{_e(cfg.bot_preset)}</b> ({_e(', '.join(cfg.series_tags) or ', '.join(cfg.search_tags) or 'all')}) · Profile: <b>{_e(cfg.active_profile)}</b>",
+            f"• Schedule: <b>{cfg.interval}m</b> · Batch: <b>{cfg.count}</b> · Rating: <b>{_e(ratings_txt)}</b> · Score ≥ <b>{cfg.min_score}</b>",
+            f"• Gender: <b>{_e(cfg.gender)}</b> ({cfg.female_chance}% F) · Wallpaper: <b>{cfg.wp_per_day}/day ({_e(cfg.wp_type)})</b> · Birthdays: <b>{_b(cfg.birthdays)}</b>",
+            f"• Approval: <b>{_e(cfg.approval_mode)}</b> · Send as: <b>{_e(cfg.send_as)}</b> · Daily limit: <b>{cfg.daily_limit or 'off'}</b>",
+            "",
+            "Tap a category below to inspect every setting.",
+            "Set any key (short name or exact <code>.env</code> name): <code>/set WALLPAPER_TYPE mobile</code>",
+            "Revert one: <code>/unset &lt;key&gt;</code> · Revert all: <code>/resetconfig</code>",
+        ]
+    return "\n".join(lines), _config_keyboard(sec if sec != "overview" else "")
 
 
 def _build_favs_view(cfg: Config) -> str:
@@ -4879,8 +5592,9 @@ def _build_help_view() -> str:
         "• <code>/pause</code> / <code>/resume</code> — Pause or resume schedule",
         "• <code>/schedule</code> / <code>/skip</code> — View slots, quiet hours, or skip next slot",
         "• <code>/queue</code> / <code>/retry</code> / <code>/clearqueue</code> — Manage content queue",
-        "• <code>/set &lt;key&gt; &lt;val&gt;</code> — Live override (interval, count, rating, gender, female_chance, max_streak, min_score)",
-        "• <code>/resetconfig</code> — Revert live overrides to .env",
+        "• <code>/set &lt;key&gt; &lt;val&gt;</code> — Override any runtime setting (short key or exact .env name)",
+        "• <code>/unset &lt;key&gt;</code> — Revert one live setting back to .env",
+        "• <code>/resetconfig</code> — Revert all live overrides to .env",
         "• <code>/fav [add|del] &lt;name&gt; [weight]</code> — Manage favorites",
         "• <code>/char [add|del|find] ...</code> — Add, remove, or search custom characters",
         "• <code>/focus [series|tags|genshin|all|hashtags|reset]</code> — Switch channel focus live",
@@ -5013,6 +5727,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                             if act == "resetconfig":
                                 state.set("overrides", {})
                                 state.set("favorites_override", None)
+                                state.set("focus", {})
+                                state.set("active_profile", None)
                                 if msg_id:
                                     _edit_admin_msg(cfg, chat_id, msg_id, "♻️ Live overrides cleared. Restarting...")
                                 _queue_action("restart", chat_id)
@@ -5039,6 +5755,14 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                                 if msg_id:
                                     _edit_admin_msg(cfg, chat_id, msg_id, "📥 Restoring from backup .zip...")
                                 _queue_action("restore_zip", chat_id, pl)
+                    elif data.startswith("cfg:"):
+                        sec = data.split(":", 1)[1].strip().lower()
+                        txt, kb = _build_config_view(cfg, state, sec)
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, txt, kb)
+                        else:
+                            _send_admin_msg(cfg, chat_id, txt, kb)
+                        toast = f"Config: {sec}"
                     elif data.startswith("ap:"):
                         _, aid, ans = (data.split(":", 2) + ["", ""])[:3]
                         def _handle_ap(d: Dict[str, object]) -> Optional[dict]:
@@ -5224,11 +5948,23 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     else:
                         sub = args[0].strip().lower()
                         rest = " ".join(args[1:]).strip()
+                        def _clear_focus_ov() -> None:
+                            ov_cur = dict(state.get("overrides") or {})
+                            changed_ov = False
+                            for fk in ("bot_preset", "series_tags", "search_tags", "default_hashtags"):
+                                if fk in ov_cur:
+                                    ov_cur.pop(fk, None)
+                                    changed_ov = True
+                            if changed_ov:
+                                state.set("overrides", ov_cur)
+
                         if sub == "reset":
+                            _clear_focus_ov()
                             state.set("focus", {})
                             apply_state_overrides(cfg, state)
                             _send_admin_msg(cfg, chat_id, "♻️ Focus reverted to <code>.env</code> defaults.\n\n" + _build_focus_view(cfg, state))
                         elif sub == "genshin":
+                            _clear_focus_ov()
                             state.set("focus", {
                                 "bot_preset": "genshin",
                                 "series_tags": ["genshin_impact"],
@@ -5239,6 +5975,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                             _queue_action("refreshchars", chat_id)
                             _send_admin_msg(cfg, chat_id, "✅ Focus switched to <b>Genshin Impact</b> (rebuilding character cache...).")
                         elif sub == "all":
+                            _clear_focus_ov()
                             state.set("focus", {
                                 "bot_preset": "all",
                                 "series_tags": [],
@@ -5270,6 +6007,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                                     )
                                 else:
                                     auto_ht = " ".join(h for h in (_tag_to_hashtag(s) for s in stags) if h)
+                                    _clear_focus_ov()
                                     state.set("focus", {
                                         "bot_preset": "series",
                                         "series_tags": stags,
@@ -5290,6 +6028,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                                 qtags = [t.strip() for t in re.split(r"[,;]+", rest) if t.strip()]
                                 cur_f = dict(state.get("focus") or {})
                                 cur_f["bot_preset"] = "tags"
+                                _clear_focus_ov()
                                 cur_f["search_tags"] = qtags
                                 cur_f.setdefault("series_tags", [])
                                 cur_f.setdefault("default_hashtags", "")
@@ -5306,6 +6045,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                                     "search_tags": list(cfg.search_tags),
                                 })
                                 ht_val = "" if rest.lower() == "none" else " ".join(t if t.startswith("#") else "#" + t for t in rest.split())
+                                _clear_focus_ov()
                                 cur_f["default_hashtags"] = ht_val
                                 state.set("focus", cur_f)
                                 apply_state_overrides(cfg, state)
@@ -5336,7 +6076,16 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                             apply_state_overrides(cfg, state)
                             _send_admin_msg(cfg, chat_id, f"✅ Active profile switched to <b>{html.escape(target)}</b>.")
                 elif cmd == "/config":
-                    _send_admin_msg(cfg, chat_id, _build_config_view(cfg, state))
+                    sec = args[0].strip().lower() if args else "overview"
+                    if sec == "all":
+                        for tab_key, _ in _CONFIG_TABS:
+                            if tab_key == "overrides":
+                                continue
+                            txt, _ = _build_config_view(cfg, state, tab_key)
+                            _send_admin_msg(cfg, chat_id, txt)
+                    else:
+                        txt, kb = _build_config_view(cfg, state, sec)
+                        _send_admin_msg(cfg, chat_id, txt, kb)
                 elif cmd == "/resetconfig":
                     _, kb = _create_confirm(state, "resetconfig")
                     _send_admin_msg(cfg, chat_id, "⚠️ Clear all live overrides and restart?", kb)
@@ -5495,11 +6244,32 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                     WAKE.set()
                     _send_admin_msg(cfg, chat_id, "▶️ Scheduled posting <b>resumed</b>.")
                 elif cmd == "/set":
-                    if len(args) < 2:
-                        _send_admin_msg(cfg, chat_id, "Usage: <code>/set &lt;key&gt; &lt;value&gt;</code>\nKeys: interval, count, rating, gender, female_chance, max_streak, min_score")
+                    if not args:
+                        cat_lines = [
+                            "⚙️ <b>Live Settings</b> — Usage: <code>/set &lt;key&gt; &lt;value&gt;</code>",
+                            "<i>Accepts short keys OR exact .env variable names (e.g. <code>WALLPAPER_TYPE</code>).</i>",
+                            "",
+                            *[f"• <b>{c}</b>: <code>{', '.join(ks)}</code>" for c, ks in _SET_CATEGORY_KEYS.items()],
+                            "",
+                            "Browse interactively: <code>/config</code> · Revert one: <code>/unset &lt;key&gt;</code>",
+                        ]
+                        _send_admin_msg(cfg, chat_id, "\n".join(cat_lines))
+                    elif len(args) == 1:
+                        cat = args[0].strip().lower()
+                        if cat in _SET_CATEGORY_KEYS:
+                            txt, kb = _build_config_view(cfg, state, cat)
+                            _send_admin_msg(cfg, chat_id, txt, kb)
+                        else:
+                            _send_admin_msg(cfg, chat_id, f"Usage: <code>/set {html.escape(args[0])} &lt;value&gt;</code>\nUse <code>none</code> to clear list/text settings, or <code>/unset {html.escape(args[0])}</code> to revert to <code>.env</code>.")
                     else:
                         ok, reply = _set_override(cfg, state, args[0], " ".join(args[1:]))
                         _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                elif cmd == "/unset":
+                    if not args:
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/unset &lt;key&gt;</code> (reverts one live setting back to <code>.env</code>)")
+                    else:
+                        ok, reply = _unset_override(cfg, state, args[0])
+                        _send_admin_msg(cfg, chat_id, ("♻️ " if ok else "❌ ") + reply)
                 elif cmd == "/fav":
                     if not args:
                         _send_admin_msg(cfg, chat_id, _build_favs_view(cfg))
