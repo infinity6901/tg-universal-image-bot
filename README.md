@@ -85,11 +85,16 @@ Keep `.env` private. It contains the bot token and may contain a GitHub token. T
 - `RATING` accepts `g`, `s`, `q`, `e`, comma-separated combinations, or `any`. The default is `g`.
 - `REQUIRE_TAGS` requires every listed tag. Prefix a tag with `-` to exclude it. `EXCLUDE_TAGS` adds exclusions; use `none` to disable its defaults.
 - `MIN_ASPECT` and `MAX_ASPECT` filter width divided by height.
+- `ARTIST_CREDIT=1` (default) adds the artist's name to captions; set it to `0` to omit it.
+- `DEFAULT_HASHTAGS` and `EXTRA_HASHTAGS` are channel hashtags; see the hashtag note below.
 - `MIN_SCORE` and `MIN_POSTS` set score and roster discovery thresholds.
 - `SCORE_WEIGHT` controls how strongly high-scoring candidates are favored; `0` samples candidates evenly.
 - `STRICT_CHARACTER=1` rejects posts tagged with additional characters.
-- `FAVORITES` uses comma-separated names with optional weights, such as `furina=3, xiao=1`. Favorites are a boost, not a restriction.
-- `GENDER=random` chooses one gender for an entire batch; `female`, `male`, or `any` control selection directly. Use `GENDER_OVERRIDES` to correct guesses.
+- `FAVORITES` uses comma-separated names with optional weights, such as `furina=3, xiao=1`. Favorites are a boost, not a restriction. `FAVORITES_CHANCE` (default `65`) is the percent chance a batch includes favorites; `FAVORITES_MIN` (default `1`) and `FAVORITES_MAX` (default: half of `IMAGES_PER_RUN`, at least 1) bound how many favorites go into such a batch, and the rest come from the normal pool.
+- `GENDER=random` chooses one gender for an entire batch, using `FEMALE_CHANCE` (default `65`, percent) or, if that is empty, `100 - MALE_CHANCE`; `GENDER_MAX_STREAK` (default `2`) limits how many batches in a row can have the same gender. `female`, `male`, or `any` control selection directly. Use `GENDER_OVERRIDES` to correct guesses.
+- `DISCOVER_MAX_CHARS` (default `80`) caps how many characters series discovery keeps.
+- `DEFAULT_HASHTAGS` sets the channel hashtags (empty means automatic) and `EXTRA_HASHTAGS` adds more; `none` disables either.
+- `ACTIVE_PROFILE` selects the starting content profile (default `default`).
 
 The bot tracks sent post IDs and MD5 hashes in `data/history.json`, preventing repeat posts while the history is retained. `MAX_HISTORY` controls its capacity.
 
@@ -117,13 +122,13 @@ Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`
 
 ### Wallpapers and birthdays
 
-`WALLPAPER_PER_DAY=0` disables scheduled wallpaper drops. `WALLPAPER_HOUR` accepts `9`, `09:30`, `6:30 am`, or `18:45`; multiple daily drops are spaced through the day. `WALLPAPER_TYPE` chooses `pc` or `mobile`. `WALLPAPER_SEND=both` sends a preview and then the original file; `document` sends only the original. `WALLPAPER_MAX_MB` and `WALLPAPER_MIN_PX` filter candidates.
+`WALLPAPER_PER_DAY=0` disables scheduled wallpaper drops. `WALLPAPER_HOUR` accepts `9`, `09:30`, `6:30 am`, or `18:45`; multiple daily drops are spaced through the day. `WALLPAPER_TYPE` chooses `pc` or `mobile`. `WALLPAPER_SEND=both` sends a preview and then the original file; `document` sends only the original. `WALLPAPER_COUNT` (default `1`, max `5`) sets images per drop. `WALLPAPER_MAX_MB` and `WALLPAPER_MIN_PX` filter candidates.
 
 `BIRTHDAYS=1` enables birthday spotlights for the configured roster. Defaults vary: birthdays default on for the Genshin preset or when `CUSTOM_BIRTHDAYS` is set, otherwise off. `CUSTOM_BIRTHDAYS` uses `name=MM-DD; another=MM-DD`. `BIRTHDAY_MESSAGE` supports `{name}` and `{date}`. `BIRTHDAY_IMAGES` controls spotlight size.
 
 ### HoYoLAB official content
 
-For the Genshin preset, `HOYOLAB_OFFICIAL` defaults on; for other presets it defaults off. Set it to `1` to enable checks. Individual switches control birthdays, monthly calendars, special art, and official wallpaper series. `HOYOLAB_UID` selects the official account and `HOYOLAB_INTERVAL_MINUTES` controls polling in loop mode.
+For the Genshin preset, `HOYOLAB_OFFICIAL` defaults on; for other presets it defaults off. Set it to `1` to enable checks. Individual switches (`HOYOLAB_BIRTHDAYS`, `HOYOLAB_CALENDARS`, `HOYOLAB_SPECIALS`, `HOYOLAB_WALLPAPERS`) control birthdays, monthly calendars, special art, and official wallpaper series. `HOYOLAB_UID` selects the official account and `HOYOLAB_INTERVAL_MINUTES` controls polling in loop mode.
 
 ### Channel index
 
@@ -131,13 +136,13 @@ For the Genshin preset, `HOYOLAB_OFFICIAL` defaults on; for other presets it def
 
 ### Backup and restore
 
-The bot can create a ZIP backup from `/backup`, send it to the admin, and optionally sync a snapshot to a private GitHub Gist. Configure `BACKUP_GIST_ID`, `GITHUB_TOKEN` (with Gist access), and optionally `BACKUP_GIST_FILE`. `BACKUP_INTERVAL_HOURS=0` disables scheduled Gist backups. A fresh host can automatically restore from the configured Gist when its history file is missing.
+The bot can create a ZIP backup from `/backup`, send it to the admin, and optionally sync a snapshot to a private GitHub Gist. Configure `BACKUP_GIST_ID`, `GITHUB_TOKEN` (with Gist access), and optionally `BACKUP_GIST_FILE`. `BACKUP_INTERVAL_HOURS=0` disables scheduled Gist backups. `BACKUP_CHAT_ID` optionally sends `/backup` ZIP files to a chat other than the admin DM. A fresh host can automatically restore from the configured Gist when its history file is missing.
 
 You can also send/reply to a ZIP backup with `/restore`, or use `/restore gist`. ZIP restore accepts only the bot's recognized JSON data files and enforces decompression limits. Restoring replaces local state and restarts the bot.
 
 ### Self-update
 
-Self-update is off by default (`SELF_UPDATE=0`). It replaces this script with a downloaded version only when `SELF_UPDATE` is enabled or an admin requests `/update`. `SELF_UPDATE_SHA256` is optional: when set, it must be the trusted, exact 64-character SHA-256 digest of the script and a mismatch prevents replacement; when blank, the bot still requires an HTTPS URL and a script that passes its content and syntax checks, but skips digest verification. `SELF_UPDATE_URL` defaults to `https://raw.githubusercontent.com/infinity6901/tg-universal-image-bot/main/universal_danbooru_bot.py`.
+Self-update is off by default (`SELF_UPDATE=0`). When enabled it checks every `SELF_UPDATE_HOURS` (default `6`; `0` disables the periodic check). It replaces this script with a downloaded version only when `SELF_UPDATE` is enabled or an admin requests `/update`. `SELF_UPDATE_SHA256` is optional: when set, it must be the trusted, exact 64-character SHA-256 digest of the script and a mismatch prevents replacement; when blank, the bot still requires an HTTPS URL and a script that passes its content and syntax checks, but skips digest verification. `SELF_UPDATE_URL` defaults to `https://raw.githubusercontent.com/infinity6901/tg-universal-image-bot/main/universal_danbooru_bot.py`.
 
 ## Command-line options
 
@@ -206,7 +211,7 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 - Only give `ADMIN_USER_ID` access to trusted people. Admins can publish, modify live configuration, and restore saved state.
 - Self-update is code execution by design. A configured SHA-256 pin verifies the exact script; leaving it blank skips that integrity check.
 - A Gist backup may contain bot history, configuration overrides, chat identifiers, and queue records. Keep the Gist private and protect its token.
-- Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
+- Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point `TELEGRAM_API` or `DANBOORU_URL` (or set `DANBOORU_LOGIN`/`DANBOORU_API_KEY` for a private account) at untrusted hosts.
 
 ## Repository contents
 

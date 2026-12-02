@@ -151,7 +151,7 @@ import zipfile
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Deque, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Deque, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 # --------------------------------------------------------------------------------------
 # Character data (resolved to Danbooru tags, then validated against the live API)
@@ -700,7 +700,9 @@ class Config:
         self.discover_max_chars = env_int("DISCOVER_MAX_CHARS", 80, 5, 300)
         self.custom_birthdays = parse_custom_birthdays(e("CUSTOM_BIRTHDAYS") or "")
         def_tags = (e("DEFAULT_HASHTAGS") or "").strip()
-        if def_tags:
+        if def_tags.lower() == "none":                    # explicit "none" = no default hashtags (no auto-derive)
+            self.default_hashtags = ""
+        elif def_tags:
             self.default_hashtags = " ".join(t if t.startswith("#") else "#" + t for t in def_tags.split())
         elif self.series_tags:
             self.default_hashtags = " ".join(h for h in (_tag_to_hashtag(s) for s in self.series_tags) if h)
