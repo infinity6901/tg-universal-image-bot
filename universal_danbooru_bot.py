@@ -706,11 +706,13 @@ class Config:
             self.default_hashtags = " ".join(h for h in (_tag_to_hashtag(s) for s in self.series_tags) if h)
         else:
             self.default_hashtags = ""
+        self.focus_items: List[dict] = []
         self._base_focus = {
             "bot_preset": self.bot_preset,
             "series_tags": list(self.series_tags),
             "search_tags": list(self.search_tags),
             "default_hashtags": self.default_hashtags,
+            "items": [],
         }
         self.active_profile = (e("ACTIVE_PROFILE") or "default").strip().lower() or "default"
         self.approval_mode = (e("APPROVAL_MODE") or "auto").strip().lower()
@@ -793,6 +795,7 @@ class Config:
             "bot_preset": self.bot_preset,
             "series_tags": list(self.series_tags),
             "search_tags": list(self.search_tags),
+            "focus_items": [],
             "discover_max_chars": self.discover_max_chars,
             "custom_birthdays": copy.deepcopy(self.custom_birthdays),
             "default_hashtags": self.default_hashtags,
@@ -879,9 +882,19 @@ def _danbooru_headers(cfg: Config, accept: str = "application/json") -> Dict[str
     return h
 
 
+class DanbooruHTTPError(RuntimeError):
+    def __init__(self, path: str, code: int, reason: str, body_msg: str = "") -> None:
+        detail = f"HTTP Error {code}: {reason}" + (f" ({body_msg})" if body_msg else "")
+        super().__init__(f"Danbooru request failed ({path}): {detail}")
+        self.path = path
+        self.code = code
+        self.body_msg = body_msg
+
+
 def dan_get_json(cfg: Config, path: str, params: Dict[str, str], retries: int = 3):
     url = f"{cfg.danbooru}/{path}?{urllib.parse.urlencode(params)}"
     last: Optional[Exception] = None
+    http_err: Optional[Tuple[int, str, str]] = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=_danbooru_headers(cfg))
@@ -889,13 +902,27 @@ def dan_get_json(cfg: Config, path: str, params: Dict[str, str], retries: int = 
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             last = exc
+            body_msg = ""
+            try:
+                raw_err = exc.read(1024).decode("utf-8", errors="replace").strip()
+                if raw_err.startswith("{"):
+                    j = json.loads(raw_err)
+                    body_msg = str(j.get("message") or j.get("error") or "").strip()[:200]
+                elif raw_err:
+                    body_msg = raw_err[:200]
+            except Exception:
+                pass
+            http_err = (exc.code, str(exc.reason or ""), body_msg)
             if exc.code not in (429, 500, 502, 503, 504):
                 break
             wait = int(exc.headers.get("Retry-After", "0") or 0) or 3 * (attempt + 1)
             time.sleep(min(wait, 30))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last = exc
+            http_err = None
             time.sleep(2 * (attempt + 1))
+    if http_err is not None:
+        raise DanbooruHTTPError(path, http_err[0], http_err[1], http_err[2])
     raise RuntimeError(f"Danbooru request failed ({path}): {last}")
 
 
@@ -2554,17 +2581,44 @@ def score_post_quality(
 # --------------------------------------------------------------------------------------
 
 def fetch_random_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[dict]:
-    """40 random posts of a tag. `narrow` (e.g. "solo") replaces the rating tag in the query so the
-    server does the filtering (free accounts may only search 2 tags); rating is then checked locally."""
-    tags = char_tag
-    if narrow:
-        tags += " " + narrow
-    elif cfg.ratings:
-        tags += " rating:" + ",".join(cfg.ratings)   # 2 tags total: fine for free accounts
-    rows = dan_get_json(cfg, "posts.json", {
-        "tags": tags, "limit": "40", "random": "true", "only": POST_FIELDS,
-    })
-    return [r for r in rows if isinstance(r, dict)]
+    """40 random posts of a tag. Automatically falls back on HTTP 422 (free/member 2-tag search limit,
+    including random=true counting toward the tag limit) since rating and require_tags are also enforced locally."""
+    base_tag = (char_tag or "").strip()
+    base_tokens = base_tag.split()
+    tags = base_tag
+    if len(base_tokens) < 2:
+        if narrow:
+            tags = f"{base_tag} {narrow}".strip()
+        elif cfg.ratings:
+            tags = f"{base_tag} rating:{','.join(cfg.ratings)}".strip()
+
+    def _query(q_tags: str, use_random: bool = True) -> List[dict]:
+        params = {"tags": q_tags, "limit": "40", "only": POST_FIELDS}
+        if use_random:
+            params["random"] = "true"
+        else:
+            params["page"] = str(random.randint(1, 5))
+        rows = dan_get_json(cfg, "posts.json", params)
+        out = [r for r in rows if isinstance(r, dict)]
+        if not use_random and len(out) > 1:
+            random.shuffle(out)
+        return out
+
+    try:
+        return _query(tags, use_random=True)
+    except DanbooruHTTPError as exc:
+        if exc.code != 422:
+            raise
+        # Fallback 1: drop narrow/rating modifier so only base_tag + random=true is sent
+        if tags != base_tag and base_tag:
+            try:
+                return _query(base_tag, use_random=True)
+            except DanbooruHTTPError as exc2:
+                if exc2.code != 422:
+                    raise
+        # Fallback 2: drop random=true (order:random counts as a tag on Danbooru) and shuffle a random page locally
+        fallback_tags = base_tag or tags
+        return _query(fallback_tags, use_random=False)
 
 
 def choose_variant(cfg: Config, post: dict, pfilters: Optional[dict] = None) -> Optional[Tuple[str, str]]:
@@ -2843,8 +2897,42 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
 
         eff_mode = str(prof.get("mode") or "auto")
         if eff_mode == "auto":
-            eff_mode = "tags" if cfg.bot_preset in ("tags", "all") else "characters"
-        if eff_mode == "tags":
+            if cfg.focus_items:
+                eff_mode = "mixed"
+            else:
+                eff_mode = "tags" if cfg.bot_preset in ("tags", "all") else "characters"
+        if eff_mode == "mixed" and cfg.focus_items and not prof.get("search_tags"):
+            items_mix = list(cfg.focus_items)
+            weights_mix = [max(0.01, float(it.get("weight", 1.0))) for it in items_mix]
+            mix_desc = ", ".join(f"{it['kind']}:{it['value']}({it['weight']:g})" for it in items_mix)
+            log(f"[INFO] this batch: weighted focus mix [{mix_desc}] | profile={prof_name}")
+            for _ in range(max(6, cfg.count * 3)):
+                if len(picked) >= cfg.count or STOP.is_set():
+                    break
+                chosen_it = random.choices(items_mix, weights=weights_mix, k=1)[0]
+                qtag = str(chosen_it["value"])
+                ikind = str(chosen_it["kind"])
+                try:
+                    posts = fetch_random_posts(cfg, qtag)
+                except Exception as exc:
+                    log(f"[WARN] {exc}")
+                    time.sleep(2)
+                    continue
+                lbl = pretty_name(qtag) if ikind in ("char", "series") else prof_name.title()
+                ctag = qtag.split()[0]
+                item = _pick_from(
+                    cfg, hist, claimed, posts, tmp_root, lbl, ctag,
+                    pfilters=pfilters, recent_artists=recent_artists, state=state,
+                )
+                if item:
+                    if ikind == "series":
+                        post_chars = str(item.post.get("tag_string_character") or "").split()
+                        if post_chars:
+                            item.char_tag = post_chars[0]
+                    recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
+                    picked.append(item)
+                time.sleep(1)
+        elif eff_mode == "tags":
             if prof.get("search_tags"):
                 base_st = list(prof.get("search_tags"))
                 if prof_name == "landscapes" and cfg.series_tags:
@@ -3272,7 +3360,7 @@ def birthday_labels(chars: Dict[str, dict], today_md: str, leap: bool, cfg: Opti
     return out
 
 
-def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Optional[State] = None) -> int:
+def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Optional[State] = None, kind_label: str = "birthday") -> int:
     tmp_root = cfg.data_dir / "tmp_bday"
     shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -3301,7 +3389,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                     break
                 picked.append(item)
         if not picked:
-            log(f"[WARN] no images for {label}'s birthday")
+            log(f"[WARN] no images for {label}'s {kind_label}")
             return 0
         headline = cfg.bday_message.replace("{name}", label).replace("{date}", time.strftime("%B %d").replace(" 0", " "))
         if state is not None:
@@ -3316,7 +3404,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
             n = engine.deliver_post_batch(claimed_pairs, tmp_root, headline=headline)
         else:
             n = send_batch(cfg, hist, picked, headline=headline)
-        log(f"[DONE] birthday spotlight for {label}: sent {n}/{len(picked)} image(s)")
+        log(f"[DONE] {kind_label} for {label}: sent {n}/{len(picked)} image(s)")
         return n
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -4348,12 +4436,33 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
     # 1. Focus block (/focus command)
     foc = state.get("focus")
     if isinstance(foc, dict) and foc:
-        if foc.get("bot_preset") in ("genshin", "series", "tags", "all", "characters"):
+        if foc.get("bot_preset") in ("genshin", "series", "tags", "all", "characters", "mixed"):
             cfg.bot_preset = str(foc["bot_preset"])
-        if isinstance(foc.get("series_tags"), list):
-            cfg.series_tags = [_norm_tag(str(t)) for t in foc["series_tags"] if str(t).strip()]
-        if isinstance(foc.get("search_tags"), list):
-            cfg.search_tags = [str(t).strip() for t in foc["search_tags"] if str(t).strip()]
+        raw_items = foc.get("items")
+        if isinstance(raw_items, list) and raw_items:
+            norm_items: List[dict] = []
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                kind = str(it.get("kind") or "").strip().lower()
+                val = str(it.get("value") or "").strip()
+                try:
+                    w = float(it.get("weight", 1.0))
+                except (TypeError, ValueError):
+                    w = 1.0
+                if kind in ("series", "tags", "char") and val and w > 0:
+                    norm_items.append({"kind": kind, "value": val, "weight": w})
+            cfg.focus_items = norm_items
+            if norm_items:
+                cfg.series_tags = [_norm_tag(it["value"]) for it in norm_items if it["kind"] == "series"]
+                cfg.search_tags = [it["value"] for it in norm_items if it["kind"] == "tags"]
+        else:
+            cfg.focus_items = []
+        if not cfg.focus_items:
+            if isinstance(foc.get("series_tags"), list):
+                cfg.series_tags = [_norm_tag(str(t)) for t in foc["series_tags"] if str(t).strip()]
+            if isinstance(foc.get("search_tags"), list):
+                cfg.search_tags = [str(t).strip() for t in foc["search_tags"] if str(t).strip()]
         if "default_hashtags" in foc and isinstance(foc.get("default_hashtags"), str):
             cfg.default_hashtags = str(foc["default_hashtags"])
         elif cfg.series_tags:
@@ -5226,29 +5335,104 @@ def _search_danbooru_char_tags(cfg: Config, query: str, limit: int = 10) -> List
     return [(name, cnt) for name, _cid, cnt in _search_danbooru_tags(cfg, query, category="char", limit=limit)]
 
 
+def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
+    """Parse '/focus add series honkai:_star_rail 2, series chainsaw_man 3' -> [{'kind','value','weight'}]."""
+    out: List[dict] = []
+    last_kind = "series"
+    kind_map = {
+        "series": "series", "anime": "series", "game": "series", "copyright": "series",
+        "tag": "tags", "tags": "tags",
+        "char": "char", "character": "char",
+    }
+    for raw_entry in re.split(r"[,;\n]+", rest or ""):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        toks = entry.split()
+        first_low = toks[0].lower()
+        if first_low == "genshin":
+            kind = "series"
+            val_toks = ["genshin_impact"] + toks[1:]
+        elif first_low in kind_map:
+            kind = kind_map[first_low]
+            val_toks = toks[1:]
+            last_kind = kind
+        else:
+            kind = last_kind
+            val_toks = toks
+
+        if not val_toks:
+            return [], f"Missing tag name in <code>{html.escape(entry)}</code>"
+
+        weight = 1.0
+        # Support trailing numeric weight (e.g. 'honkai:_star_rail 2') OR '=weight' (e.g. 'honkai:_star_rail=2')
+        if len(val_toks) >= 2:
+            try:
+                w_cand = float(val_toks[-1])
+                if w_cand <= 0:
+                    return [], f"Weight must be &gt; 0 in <code>{html.escape(entry)}</code>"
+                weight = w_cand
+                val_toks = val_toks[:-1]
+            except ValueError:
+                pass
+        val_raw = " ".join(val_toks).strip()
+        if "=" in val_raw and weight == 1.0:
+            left, _, right = val_raw.rpartition("=")
+            try:
+                w_cand = float(right.strip())
+                if w_cand <= 0:
+                    return [], f"Weight must be &gt; 0 in <code>{html.escape(entry)}</code>"
+                weight = w_cand
+                val_raw = left.strip()
+            except ValueError:
+                pass
+
+        val = _norm_tag(val_raw) if kind in ("series", "char") else val_raw.strip()
+        if not val:
+            return [], f"Missing tag name in <code>{html.escape(entry)}</code>"
+        out.append({"kind": kind, "value": val, "weight": weight})
+    if not out:
+        return [], "Usage: <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code>"
+    return out, None
+
+
 def _build_focus_view(cfg: Config, state: State) -> str:
     live = bool(state.get("focus"))
     tag_src = " <i>(live override)</i>" if live else " <i>(from .env)</i>"
     ser = ", ".join(cfg.series_tags) if cfg.series_tags else "(none)"
     stags = ", ".join(cfg.search_tags) if cfg.search_tags else "(none)"
     htags = cfg.default_hashtags or "(none)"
-    return "\n".join([
+    lines = [
         f"🎯 <b>Bot Focus</b>{tag_src}",
         "",
         f"• Preset: <b>{html.escape(cfg.bot_preset)}</b>",
-        f"• Series tags: <code>{html.escape(ser)}</code>",
-        f"• Search tags: <code>{html.escape(stags)}</code>",
+    ]
+    if cfg.focus_items:
+        total_w = sum(max(0.01, float(it.get("weight", 1.0))) for it in cfg.focus_items)
+        lines.append(f"• Weighted mix (<b>{len(cfg.focus_items)}</b>):")
+        for it in cfg.focus_items:
+            w = float(it.get("weight", 1.0))
+            pct = (w / total_w) * 100.0 if total_w > 0 else 0.0
+            lines.append(
+                f"  – <code>[{html.escape(it['kind'])}]</code> <code>{html.escape(it['value'])}</code> · "
+                f"weight <b>{w:g}</b> ({pct:.0f}%)"
+            )
+    else:
+        lines.append(f"• Series tags: <code>{html.escape(ser)}</code>")
+        lines.append(f"• Search tags: <code>{html.escape(stags)}</code>")
+    lines.extend([
         f"• Default hashtags: <code>{html.escape(htags)}</code>",
         f"• Active profile: <b>{html.escape(cfg.active_profile)}</b>",
         "",
-        "<b>Switch live:</b>",
-        "• <code>/focus series honkai:_star_rail</code>",
-        "• <code>/focus tags scenery, night_sky</code>",
-        "• <code>/focus genshin</code> · <code>/focus all</code>",
-        "• <code>/focus hashtags #HonkaiStarRail</code>",
-        "• <code>/focus reset</code> (revert to .env)",
+        "<b>Switch / Mix live:</b>",
+        "• <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code>",
+        "• <code>/focus add tags scenery 1, char furina_(genshin_impact) 2</code>",
+        "• <code>/focus del chainsaw_man</code> · <code>/focus weight chainsaw_man 5</code>",
+        "• <code>/focus series honkai:_star_rail</code> · <code>/focus tags scenery</code>",
+        "• <code>/focus genshin</code> · <code>/focus all</code> · <code>/focus reset</code>",
         "• <code>/tag series star rail</code> (find official Danbooru tags)",
     ])
+    return "\n".join(lines)
 
 
 def _update_char_cache_incremental(cfg: Config, label: str, tags: List[str], remove: bool = False) -> Optional[str]:
@@ -5597,7 +5781,7 @@ def _build_help_view() -> str:
         "• <code>/resetconfig</code> — Revert all live overrides to .env",
         "• <code>/fav [add|del] &lt;name&gt; [weight]</code> — Manage favorites",
         "• <code>/char [add|del|find] ...</code> — Add, remove, or search custom characters",
-        "• <code>/focus [series|tags|genshin|all|hashtags|reset]</code> — Switch channel focus live",
+        "• <code>/focus [add|del|weight|series|tags|genshin|all|hashtags|reset]</code> — Switch or mix weighted focus live",
         "• <code>/tag [series|char|artist|general] &lt;query&gt;</code> — Find official Danbooru tags",
         "• <code>/profiles</code> / <code>/setprofile &lt;name&gt;</code> — View or switch tag profiles",
         "",
@@ -6035,12 +6219,119 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                                 state.set("focus", cur_f)
                                 apply_state_overrides(cfg, state)
                                 _send_admin_msg(cfg, chat_id, f"✅ Focus switched to tag mode: <code>{html.escape(', '.join(qtags))}</code>.")
+                        elif sub == "add":
+                            entries, err = _parse_focus_add_entries(rest)
+                            if err:
+                                _send_admin_msg(cfg, chat_id, f"❌ {err}")
+                            else:
+                                check_tags = [e["value"] for e in entries if e["kind"] in ("series", "char")]
+                                missing: List[str] = []
+                                if check_tags:
+                                    try:
+                                        rows = dan_get_json(cfg, "tags.json", {
+                                            "search[name_comma]": ",".join(check_tags),
+                                            "limit": "40",
+                                            "only": "name,post_count",
+                                        })
+                                        counts = {
+                                            str(r["name"]): int(r.get("post_count") or 0)
+                                            for r in (rows if isinstance(rows, list) else [])
+                                            if isinstance(r, dict) and r.get("name")
+                                        }
+                                        missing = [t for t in check_tags if counts.get(t, 0) <= 0]
+                                    except Exception:
+                                        missing = []
+                                if missing:
+                                    _send_admin_msg(
+                                        cfg, chat_id,
+                                        f"❌ Tag(s) not found on Danbooru: <code>{html.escape(', '.join(missing))}</code>\n"
+                                        f"Try <code>/tag {html.escape(missing[0].replace('_', ' '))}</code> to find the exact official tag."
+                                    )
+                                else:
+                                    cur_items: List[dict] = list(cfg.focus_items)
+                                    if not cur_items:
+                                        for s in cfg.series_tags:
+                                            cur_items.append({"kind": "series", "value": s, "weight": 1.0})
+                                        for qt in cfg.search_tags:
+                                            cur_items.append({"kind": "tags", "value": qt, "weight": 1.0})
+                                    for ne in entries:
+                                        matched = next((x for x in cur_items if x["kind"] == ne["kind"] and x["value"] == ne["value"]), None)
+                                        if matched:
+                                            matched["weight"] = ne["weight"]
+                                        else:
+                                            cur_items.append(ne)
+                                    ser_list = [x["value"] for x in cur_items if x["kind"] == "series"]
+                                    tag_list = [x["value"] for x in cur_items if x["kind"] == "tags"]
+                                    auto_ht = " ".join(h for h in (_tag_to_hashtag(s) for s in ser_list) if h)
+                                    _clear_focus_ov()
+                                    state.set("focus", {
+                                        "bot_preset": "mixed",
+                                        "items": cur_items,
+                                        "series_tags": ser_list,
+                                        "search_tags": tag_list,
+                                        "default_hashtags": auto_ht,
+                                    })
+                                    apply_state_overrides(cfg, state)
+                                    _send_admin_msg(cfg, chat_id, "✅ Updated weighted focus mix!\n\n" + _build_focus_view(cfg, state))
+                        elif sub in ("del", "remove", "rm"):
+                            if not rest:
+                                _send_admin_msg(cfg, chat_id, "Usage: <code>/focus del honkai:_star_rail</code>")
+                            else:
+                                target = _norm_tag(rest)
+                                cur_items = [x for x in cfg.focus_items if _norm_tag(x["value"]) != target and x["value"].lower() != rest.strip().lower()]
+                                if len(cur_items) == len(cfg.focus_items):
+                                    _send_admin_msg(cfg, chat_id, f"❌ <code>{html.escape(rest)}</code> is not in the current focus mix.")
+                                else:
+                                    _clear_focus_ov()
+                                    if cur_items:
+                                        ser_list = [x["value"] for x in cur_items if x["kind"] == "series"]
+                                        tag_list = [x["value"] for x in cur_items if x["kind"] == "tags"]
+                                        auto_ht = " ".join(h for h in (_tag_to_hashtag(s) for s in ser_list) if h)
+                                        state.set("focus", {
+                                            "bot_preset": "mixed",
+                                            "items": cur_items,
+                                            "series_tags": ser_list,
+                                            "search_tags": tag_list,
+                                            "default_hashtags": auto_ht,
+                                        })
+                                    else:
+                                        state.set("focus", {"bot_preset": "all", "items": [], "series_tags": [], "search_tags": [], "default_hashtags": ""})
+                                    apply_state_overrides(cfg, state)
+                                    _send_admin_msg(cfg, chat_id, f"🗑 Removed <code>{html.escape(rest)}</code> from focus.\n\n" + _build_focus_view(cfg, state))
+                        elif sub == "weight":
+                            w_parts = rest.split()
+                            if len(w_parts) < 2:
+                                _send_admin_msg(cfg, chat_id, "Usage: <code>/focus weight chainsaw_man 5</code>")
+                            else:
+                                try:
+                                    new_w = float(w_parts[-1])
+                                    if new_w <= 0:
+                                        raise ValueError
+                                except ValueError:
+                                    _send_admin_msg(cfg, chat_id, "❌ Weight must be a positive number (e.g. <code>2</code> or <code>1.5</code>).")
+                                else:
+                                    t_raw = " ".join(w_parts[:-1]).strip()
+                                    t_norm = _norm_tag(t_raw)
+                                    cur_items = [dict(x) for x in cfg.focus_items]
+                                    hit = next((x for x in cur_items if _norm_tag(x["value"]) == t_norm or x["value"].lower() == t_raw.lower()), None)
+                                    if not hit:
+                                        _send_admin_msg(cfg, chat_id, f"❌ <code>{html.escape(t_raw)}</code> is not in the current focus mix.")
+                                    else:
+                                        hit["weight"] = new_w
+                                        cur_f = dict(state.get("focus") or {})
+                                        cur_f["bot_preset"] = "mixed"
+                                        cur_f["items"] = cur_items
+                                        _clear_focus_ov()
+                                        state.set("focus", cur_f)
+                                        apply_state_overrides(cfg, state)
+                                        _send_admin_msg(cfg, chat_id, f"⚖️ Updated weight for <code>{html.escape(hit['value'])}</code> → <b>{new_w:g}</b>\n\n" + _build_focus_view(cfg, state))
                         elif sub == "hashtags":
                             if not rest:
                                 _send_admin_msg(cfg, chat_id, "Usage: <code>/focus hashtags #HonkaiStarRail #HSR</code> or <code>/focus hashtags none</code>")
                             else:
                                 cur_f = dict(state.get("focus") or {
                                     "bot_preset": cfg.bot_preset,
+                                    "items": list(cfg.focus_items),
                                     "series_tags": list(cfg.series_tags),
                                     "search_tags": list(cfg.search_tags),
                                 })
@@ -6496,15 +6787,22 @@ def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, 
     if label:
         info = chars[label]
     else:
+        resolved_tag = default_tag(want, cfg.series_tags)
+        try:
+            matches = _search_danbooru_tags(cfg, want, "char", limit=3)
+            if matches:
+                resolved_tag = matches[0][0]
+        except Exception:
+            pass
         label = pretty_name(want)
-        info = {"tags": [default_tag(want)], "gender": "unknown"}
+        info = {"tags": [resolved_tag], "gender": "unknown"}
 
     orig_bday_count = cfg.bday_count
     orig_bday_msg = cfg.bday_message
     try:
         cfg.bday_count = count or cfg.count
         cfg.bday_message = f"✨ {label} Spotlight"
-        n = run_birthday(cfg, hist, label, info, state=state)
+        n = run_birthday(cfg, hist, label, info, state=state, kind_label="spotlight")
         if n:
             SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
             SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
