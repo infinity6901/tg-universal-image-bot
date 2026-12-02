@@ -749,6 +749,8 @@ class Config:
         self.index_posts = (e("INDEX_POSTS") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.index_ids = [int(x) for x in re.findall(r"\d+", e("INDEX_MESSAGE_IDS") or "")]
         self.index_pin = (e("INDEX_PIN") or "0").strip().lower() in ("1", "true", "yes", "on")
+        self.mascots = [_norm_tag(t.strip().lstrip("#")) for t in re.split(r"[,;\n]+", e("MASCOT_TAGS") or "")
+                        if t.strip().lstrip("#")]
         self.strict_char = (e("STRICT_CHARACTER") or "").strip().lower() in ("1", "true", "yes", "on")
         self.gender_overrides = parse_gender_overrides(e("GENDER_OVERRIDES") or "")
         self.favorites = parse_favorites(e("FAVORITES") or "")
@@ -2678,6 +2680,12 @@ def choose_variant(cfg: Config, post: dict, pfilters: Optional[dict] = None) -> 
     return (url, ext) if ext in IMAGE_EXTS else None
 
 
+def is_mascot_tag(cfg: Config, tag: str) -> bool:
+    """True if a character tag is a MASCOT_TAGS entry: 'pochita' matches pochita_(chainsaw_man) too."""
+    tag = tag.lower()
+    return any(tag == m or tag.startswith(m + "_(") for m in cfg.mascots)
+
+
 def series_enforced(cfg: Config) -> bool:
     """True when the roster was auto-discovered from SERIES_TAGS, so posts must belong to that series.
 
@@ -2716,9 +2724,18 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         copyrights = set(str(post.get("tag_string_copyright") or "").lower().split())
         if not copyrights & set(cfg.series_tags):
             return False                                  # a character from another franchise
+    if cfg.mascots and own_tags:
+        post_chars = set(str(post.get("tag_string_character") or "").lower().split())
+        non_mascots = {c for c in post_chars if not is_mascot_tag(cfg, c)}
+        if all(is_mascot_tag(cfg, t) for t in own_tags) and len(non_mascots) > 1:
+            return False        # found via a mascot, but several real characters share it: can't tell who it is of
     if cfg.strict_char and own_tags:
         chars_in_post = set(str(post.get("tag_string_character") or "").lower().split())
-        if not chars_in_post <= own_tags:
+        extra = {c for c in chars_in_post - own_tags if not is_mascot_tag(cfg, c)}
+        if cfg.mascots and all(is_mascot_tag(cfg, t) for t in own_tags):
+            if len(extra) > 1:
+                return False                              # mascot search: at most one real character (it gets the credit)
+        elif extra:
             return False                                  # another character is tagged in this post
     return req <= tags and not (excl & tags)
 
@@ -2736,6 +2753,19 @@ class Picked:
     @property
     def md5(self) -> str:
         return str(self.post.get("md5") or "")
+
+
+def reattribute_mascot(cfg: Config, item: "Picked") -> None:
+    """A post found under a mascot (e.g. Pochita) that also tags exactly one real character (Power wearing a
+    Pochita shirt) is credited to that character: hashtag and series hashtag follow her, not the mascot."""
+    if not cfg.mascots or not is_mascot_tag(cfg, item.tag):
+        return
+    chars = str(item.post.get("tag_string_character") or "").lower().split()
+    real = [c for c in chars if not is_mascot_tag(cfg, c)]
+    if len(real) == 1:
+        log(f"[INFO] post {item.pid} found under {item.tag} also shows {real[0]}; credited to {real[0]}")
+        item.tag = real[0]
+        item.char_tag = pretty_name(real[0])
 
 
 def hashtag(char_tag: str) -> str:
@@ -3043,6 +3073,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     if item:
                         break
                 if item:
+                    reattribute_mascot(cfg, item)
                     recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
                     picked.append(item)
                     used.add(label)
