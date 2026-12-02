@@ -75,7 +75,7 @@ Keep `.env` private. It contains the bot token and may contain a GitHub token. T
 | `all` | Broad character/tag behavior; with `auto`, the default falls back to the built-in character collection. |
 | `genshin` | Enables the built-in Genshin roster and defaults Genshin birthday and HoYoLAB features on. |
 
-`SERIES_TAGS` uses Danbooru copyright tags such as `honkai:_star_rail`. Separate multiple entries with commas, semicolons, or newlines. `SEARCH_TAGS` uses Danbooru search tags such as `landscape`, `sky`, or `architecture`.
+`SERIES_TAGS` uses Danbooru copyright tags such as `honkai:_star_rail`. In `series` mode the character roster is discovered only from single-franchise posts (crossovers are ignored, and a character must appear at least twice), and scheduled posts and wallpapers must carry one of the series tags. Manual `/post <character>` spotlights and birthdays are not restricted this way, and neither are rosters you set yourself with `CHARACTERS` or `CHARACTER_TAGS`. Separate multiple entries with commas, semicolons, or newlines. `SEARCH_TAGS` uses Danbooru search tags such as `landscape`, `sky`, or `architecture`.
 
 `CHARACTERS` is a comma-separated roster restriction. `CHARACTER_TAGS` adds or overrides Danbooru tags using `display name=tag1|tag2; another name=tag`. Aliases merge with built-in aliases for known characters. Use Danbooru tag syntax with underscores and parenthetical series names where needed.
 

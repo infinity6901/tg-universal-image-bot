@@ -2160,17 +2160,23 @@ def discover_series_characters(cfg: Config) -> Dict[str, List[str]]:
     if not cfg.series_tags:
         return {}
     counts: Dict[str, int] = {}
+    allowed = set(cfg.series_tags) | {"original"}
+    skipped_cross = 0
     for series in cfg.series_tags:
         try:
-            for page in (1, 2):
+            for page in (1, 2, 3):
                 rows = dan_get_json(cfg, "posts.json", {
                     "tags": f"{series} order:favcount",
                     "limit": "100",
                     "page": str(page),
-                    "only": "tag_string_character",
+                    "only": "tag_string_character,tag_string_copyright",
                 })
                 for r in rows if isinstance(rows, list) else []:
                     if not isinstance(r, dict):
+                        continue
+                    copyrights = {c.lower() for c in str(r.get("tag_string_copyright") or "").split()}
+                    if not copyrights & set(cfg.series_tags) or not copyrights <= allowed:
+                        skipped_cross += 1             # crossover / collage: its characters are not this series'
                         continue
                     for ct in str(r.get("tag_string_character") or "").split():
                         ct = ct.strip().lower()
@@ -2179,6 +2185,9 @@ def discover_series_characters(cfg: Config) -> Dict[str, List[str]]:
                 time.sleep(0.6)
         except Exception as exc:
             log(f"[WARN] series character discovery failed for '{series}': {exc}")
+    if skipped_cross:
+        log(f"[INFO] series discovery ignored {skipped_cross} crossover post(s) with other franchises")
+    counts = {t: n for t, n in counts.items() if n >= 2}          # one-off appearances are usually noise
     ranked = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:cfg.discover_max_chars]
     groups: Dict[str, List[str]] = {}
     for tag, _ in ranked:
@@ -2314,7 +2323,7 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
     """{label: {'tags': [...], 'gender': 'female'|'male'|'unknown'}}, validated live, cached 7 days."""
     groups = build_groups(cfg)
     cache = cfg.data_dir / "characters.json"
-    key = {"v": 3, "min_posts": cfg.min_posts, "groups": groups}
+    key = {"v": 4, "min_posts": cfg.min_posts, "groups": groups}
     try:
         c = json.loads(cache.read_text(encoding="utf-8"))
         if c.get("key") == key and time.time() - c.get("ts", 0) < c.get("ttl", 7 * 86400) and c.get("chars"):
@@ -2669,9 +2678,18 @@ def choose_variant(cfg: Config, post: dict, pfilters: Optional[dict] = None) -> 
     return (url, ext) if ext in IMAGE_EXTS else None
 
 
+def series_enforced(cfg: Config) -> bool:
+    """True when the roster was auto-discovered from SERIES_TAGS, so posts must belong to that series.
+
+    Not enforced for hand-picked rosters (CHARACTERS / CHARACTER_TAGS), which may span franchises.
+    """
+    return bool(cfg.bot_preset == "series" and cfg.series_tags
+                and not cfg.only_chars and not parse_aliases(cfg.alias_text))
+
+
 def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
                        own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
-                       state: Optional[State] = None) -> bool:
+                       state: Optional[State] = None, series_check: bool = False) -> bool:
     pid = int(post.get("id") or 0)
     md5 = str(post.get("md5") or "").strip().lower()
     if not pid or pid in claimed or hist.seen(pid, md5):
@@ -2694,6 +2712,10 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         if artists & excl_artists:
             return False
     tags = set(str(post.get("tag_string") or "").lower().split())
+    if series_check and series_enforced(cfg):
+        copyrights = set(str(post.get("tag_string_copyright") or "").lower().split())
+        if not copyrights & set(cfg.series_tags):
+            return False                                  # a character from another franchise
     if cfg.strict_char and own_tags:
         chars_in_post = set(str(post.get("tag_string_character") or "").lower().split())
         if not chars_in_post <= own_tags:
@@ -2855,10 +2877,11 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                tmp_root: Path, label: str, tag: str = "",
                own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                recent_artists: Optional[Set[str]] = None,
-               state: Optional[State] = None) -> Optional[Picked]:
+               state: Optional[State] = None, series_check: bool = False) -> Optional[Picked]:
     pref_artists = pfilters.get("preferred_artists") if pfilters else None
     for post in order_posts(cfg, posts, recent_artists=recent_artists, preferred_artists=pref_artists):
-        if not post_is_acceptable(cfg, hist, claimed, post, own_tags, pfilters=pfilters, state=state):
+        if not post_is_acceptable(cfg, hist, claimed, post, own_tags, pfilters=pfilters, state=state,
+                                  series_check=series_check):
             continue
         variant = choose_variant(cfg, post, pfilters=pfilters)
         if not variant:
@@ -3014,6 +3037,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     item = _pick_from(
                         cfg, hist, claimed, posts, tmp_root, label, tag,
                         set(all_chars[label]["tags"]), pfilters=pfilters, recent_artists=recent_artists, state=state,
+                        series_check=True,
                     )
                     time.sleep(1)                         # be polite to Danbooru
                     if item:
@@ -3293,7 +3317,8 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                 continue
             time.sleep(1)
             for post in order_posts(cfg, posts):
-                if label in used or not post_is_acceptable(cfg, hist, claimed, post, set(tags), state=state):
+                if label in used or not post_is_acceptable(cfg, hist, claimed, post, set(tags), state=state,
+                                                           series_check=True):
                     continue
                 variant = wallpaper_variant(cfg, post, kind)
                 if not variant:
@@ -5461,7 +5486,7 @@ def _update_char_cache_incremental(cfg: Config, label: str, tags: List[str], rem
         except Exception:
             pass
         chars[label] = {"tags": tags, "gender": gender}
-    key = {"v": 3, "min_posts": cfg.min_posts, "groups": build_groups(cfg)}
+    key = {"v": 4, "min_posts": cfg.min_posts, "groups": build_groups(cfg)}
     try:
         cache.write_text(json.dumps({
             "ts": c.get("ts", time.time()), "key": key, "chars": chars,
