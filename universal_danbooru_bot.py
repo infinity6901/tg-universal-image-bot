@@ -681,6 +681,12 @@ class Config:
             self.default_hashtags = " ".join(h for h in (_tag_to_hashtag(s) for s in self.series_tags) if h)
         else:
             self.default_hashtags = ""
+        self._base_focus = {
+            "bot_preset": self.bot_preset,
+            "series_tags": list(self.series_tags),
+            "search_tags": list(self.search_tags),
+            "default_hashtags": self.default_hashtags,
+        }
         self.active_profile = (e("ACTIVE_PROFILE") or "default").strip().lower() or "default"
         self.approval_mode = (e("APPROVAL_MODE") or "auto").strip().lower()
         if self.approval_mode not in ("auto", "manual"):
@@ -4057,6 +4063,8 @@ ADMIN_MENU_COMMANDS = [
     {"command": "retry", "description": "Retry all failed queue items"},
     {"command": "clearqueue", "description": "Clear pending content queue (with confirm)"},
     {"command": "skip", "description": "Skip the next scheduled slot"},
+    {"command": "focus", "description": "View/switch bot focus: /focus [series|tags|genshin|all|hashtags|reset]"},
+    {"command": "tag", "description": "Search official Danbooru tags: /tag [series|char|artist|general] <query>"},
     {"command": "profiles", "description": "List content tag profiles"},
     {"command": "setprofile", "description": "Switch active profile: /setprofile <name>"},
     {"command": "char", "description": "Custom chars: /char [add|del|find] ..."},
@@ -4155,6 +4163,24 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
     ov = state.get("overrides")
     if isinstance(ov, dict) and ov.get("approval_mode") in ("auto", "manual"):
         cfg.approval_mode = str(ov["approval_mode"])
+    base_f = getattr(cfg, "_base_focus", None)
+    if isinstance(base_f, dict):
+        cfg.bot_preset = str(base_f["bot_preset"])
+        cfg.series_tags = list(base_f["series_tags"])
+        cfg.search_tags = list(base_f["search_tags"])
+        cfg.default_hashtags = str(base_f["default_hashtags"])
+    foc = state.get("focus")
+    if isinstance(foc, dict) and foc:
+        if foc.get("bot_preset") in ("genshin", "series", "tags", "all", "characters"):
+            cfg.bot_preset = str(foc["bot_preset"])
+        if isinstance(foc.get("series_tags"), list):
+            cfg.series_tags = [_norm_tag(str(t)) for t in foc["series_tags"] if str(t).strip()]
+        if isinstance(foc.get("search_tags"), list):
+            cfg.search_tags = [str(t).strip() for t in foc["search_tags"] if str(t).strip()]
+        if "default_hashtags" in foc and isinstance(foc.get("default_hashtags"), str):
+            cfg.default_hashtags = str(foc["default_hashtags"])
+        elif cfg.series_tags:
+            cfg.default_hashtags = " ".join(h for h in (_tag_to_hashtag(s) for s in cfg.series_tags) if h)
 
 
 def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool, str]:
@@ -4419,22 +4445,97 @@ def _build_chars_view(state: State) -> str:
     )
 
 
-def _search_danbooru_char_tags(cfg: Config, query: str, limit: int = 10) -> List[Tuple[str, int]]:
+_DANBOORU_CAT_IDS = {
+    "general": "0", "gen": "0", "tag": "0",
+    "artist": "1", "art": "1",
+    "series": "3", "copyright": "3", "anime": "3", "game": "3",
+    "char": "4", "character": "4",
+}
+_DANBOORU_CAT_LABELS = {0: "General", 1: "Artist", 3: "Series", 4: "Character", 5: "Meta"}
+
+
+def _search_danbooru_tags(cfg: Config, query: str, category: str = "", limit: int = 12) -> List[Tuple[str, int, int]]:
+    """Search official Danbooru tags (and active tag aliases) returning [(name, category_id, post_count)]."""
     cleaned = _norm_tag(query)
     if not cleaned:
         return []
-    rows = dan_get_json(cfg, "tags.json", {
+    results: Dict[str, Tuple[int, int]] = {}
+    cat_id = _DANBOORU_CAT_IDS.get(category.strip().lower(), "")
+
+    try:
+        alias_rows = dan_get_json(cfg, "tag_aliases.json", {
+            "search[antecedent_name]": cleaned,
+            "search[status]": "active",
+            "limit": "5",
+        })
+        consequents = [
+            str(r["consequent_name"])
+            for r in (alias_rows if isinstance(alias_rows, list) else [])
+            if isinstance(r, dict) and r.get("consequent_name")
+        ]
+        if consequents:
+            t_rows = dan_get_json(cfg, "tags.json", {
+                "search[name_comma]": ",".join(consequents),
+                "limit": "10",
+                "only": "name,category,post_count",
+            })
+            for r in (t_rows if isinstance(t_rows, list) else []):
+                if not isinstance(r, dict) or not r.get("name"):
+                    continue
+                cid = int(r.get("category") or 0)
+                cnt = int(r.get("post_count") or 0)
+                if cnt > 0 and (not cat_id or str(cid) == cat_id):
+                    results[str(r["name"])] = (cid, cnt)
+    except Exception:
+        pass
+
+    params = {
         "search[name_matches]": f"*{cleaned}*",
-        "search[category]": "4",
         "search[order]": "count",
         "limit": str(limit),
-        "only": "name,post_count",
-    })
-    return [
-        (str(r["name"]), int(r.get("post_count") or 0))
-        for r in (rows if isinstance(rows, list) else [])
-        if isinstance(r, dict) and r.get("name") and int(r.get("post_count") or 0) > 0
-    ]
+        "only": "name,category,post_count",
+    }
+    if cat_id:
+        params["search[category]"] = cat_id
+    rows = dan_get_json(cfg, "tags.json", params)
+    for r in (rows if isinstance(rows, list) else []):
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        cnt = int(r.get("post_count") or 0)
+        if cnt > 0:
+            results[str(r["name"])] = (int(r.get("category") or 0), cnt)
+
+    ranked = sorted(results.items(), key=lambda kv: kv[1][1], reverse=True)[:limit]
+    return [(name, cid, cnt) for name, (cid, cnt) in ranked]
+
+
+def _search_danbooru_char_tags(cfg: Config, query: str, limit: int = 10) -> List[Tuple[str, int]]:
+    return [(name, cnt) for name, _cid, cnt in _search_danbooru_tags(cfg, query, category="char", limit=limit)]
+
+
+def _build_focus_view(cfg: Config, state: State) -> str:
+    live = bool(state.get("focus"))
+    tag_src = " <i>(live override)</i>" if live else " <i>(from .env)</i>"
+    ser = ", ".join(cfg.series_tags) if cfg.series_tags else "(none)"
+    stags = ", ".join(cfg.search_tags) if cfg.search_tags else "(none)"
+    htags = cfg.default_hashtags or "(none)"
+    return "\n".join([
+        f"🎯 <b>Bot Focus</b>{tag_src}",
+        "",
+        f"• Preset: <b>{html.escape(cfg.bot_preset)}</b>",
+        f"• Series tags: <code>{html.escape(ser)}</code>",
+        f"• Search tags: <code>{html.escape(stags)}</code>",
+        f"• Default hashtags: <code>{html.escape(htags)}</code>",
+        f"• Active profile: <b>{html.escape(cfg.active_profile)}</b>",
+        "",
+        "<b>Switch live:</b>",
+        "• <code>/focus series honkai:_star_rail</code>",
+        "• <code>/focus tags scenery, night_sky</code>",
+        "• <code>/focus genshin</code> · <code>/focus all</code>",
+        "• <code>/focus hashtags #HonkaiStarRail</code>",
+        "• <code>/focus reset</code> (revert to .env)",
+        "• <code>/tag series star rail</code> (find official Danbooru tags)",
+    ])
 
 
 def _update_char_cache_incremental(cfg: Config, label: str, tags: List[str], remove: bool = False) -> Optional[str]:
@@ -4782,6 +4883,8 @@ def _build_help_view() -> str:
         "• <code>/resetconfig</code> — Revert live overrides to .env",
         "• <code>/fav [add|del] &lt;name&gt; [weight]</code> — Manage favorites",
         "• <code>/char [add|del|find] ...</code> — Add, remove, or search custom characters",
+        "• <code>/focus [series|tags|genshin|all|hashtags|reset]</code> — Switch channel focus live",
+        "• <code>/tag [series|char|artist|general] &lt;query&gt;</code> — Find official Danbooru tags",
         "• <code>/profiles</code> / <code>/setprofile &lt;name&gt;</code> — View or switch tag profiles",
         "",
         "<b>Maintenance</b>",
@@ -5073,6 +5176,142 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                 elif cmd == "/logs":
                     n = int(args[0]) if args and args[0].isdigit() else 25
                     _send_admin_msg(cfg, chat_id, _build_logs_view(n))
+                elif cmd in ("/tag", "/findtag"):
+                    if not args:
+                        _send_admin_msg(
+                            cfg, chat_id,
+                            "🔍 <b>Search Official Danbooru Tags</b>\n\n"
+                            "Usage: <code>/tag [series|char|artist|general] &lt;query&gt;</code>\n"
+                            "Examples:\n"
+                            "• <code>/tag series star rail</code>\n"
+                            "• <code>/tag char firefly</code>\n"
+                            "• <code>/tag scenery</code>"
+                        )
+                    else:
+                        cat_filter = ""
+                        q_parts = args
+                        if len(args) >= 2 and args[0].lower() in _DANBOORU_CAT_IDS:
+                            cat_filter = args[0].lower()
+                            q_parts = args[1:]
+                        q_str = " ".join(q_parts).strip()
+                        try:
+                            hits = _search_danbooru_tags(cfg, q_str, category=cat_filter, limit=12)
+                            if not hits:
+                                _send_admin_msg(cfg, chat_id, f"No official Danbooru tags found for <code>{html.escape(q_str)}</code>.")
+                            else:
+                                rows = []
+                                for tname, cid, cnt in hits:
+                                    clbl = _DANBOORU_CAT_LABELS.get(cid, "Tag")
+                                    rows.append(f"• <code>{html.escape(tname)}</code> <i>[{clbl}]</i> — {cnt:,} posts")
+                                top_name, top_cid, _ = hits[0]
+                                if top_cid == 3:
+                                    hint = f"\n\nUse: <code>/focus series {html.escape(top_name)}</code>"
+                                elif top_cid == 4:
+                                    hint = f"\n\nUse: <code>/char add {html.escape(pretty_name(top_name).lower())}={html.escape(top_name)}</code>"
+                                else:
+                                    hint = f"\n\nUse: <code>/focus tags {html.escape(top_name)}</code>"
+                                cat_hdr = f" ({cat_filter})" if cat_filter else ""
+                                _send_admin_msg(
+                                    cfg, chat_id,
+                                    f"🔍 <b>Official Danbooru Tags for '{html.escape(q_str)}'</b>{html.escape(cat_hdr)}\n\n"
+                                    + "\n".join(rows) + hint
+                                )
+                        except Exception as exc:
+                            _send_admin_msg(cfg, chat_id, f"❌ Tag search failed: <code>{html.escape(str(exc)[:200])}</code>")
+                elif cmd == "/focus":
+                    if not args:
+                        _send_admin_msg(cfg, chat_id, _build_focus_view(cfg, state))
+                    else:
+                        sub = args[0].strip().lower()
+                        rest = " ".join(args[1:]).strip()
+                        if sub == "reset":
+                            state.set("focus", {})
+                            apply_state_overrides(cfg, state)
+                            _send_admin_msg(cfg, chat_id, "♻️ Focus reverted to <code>.env</code> defaults.\n\n" + _build_focus_view(cfg, state))
+                        elif sub == "genshin":
+                            state.set("focus", {
+                                "bot_preset": "genshin",
+                                "series_tags": ["genshin_impact"],
+                                "search_tags": [],
+                                "default_hashtags": "#genshin_impact",
+                            })
+                            apply_state_overrides(cfg, state)
+                            _queue_action("refreshchars", chat_id)
+                            _send_admin_msg(cfg, chat_id, "✅ Focus switched to <b>Genshin Impact</b> (rebuilding character cache...).")
+                        elif sub == "all":
+                            state.set("focus", {
+                                "bot_preset": "all",
+                                "series_tags": [],
+                                "search_tags": [],
+                                "default_hashtags": "",
+                            })
+                            apply_state_overrides(cfg, state)
+                            _send_admin_msg(cfg, chat_id, "✅ Focus switched to <b>all</b> (general Danbooru art).")
+                        elif sub == "series":
+                            if not rest:
+                                _send_admin_msg(cfg, chat_id, "Usage: <code>/focus series honkai:_star_rail</code> (comma-separated for multiple).\nFind official tags with <code>/tag series &lt;name&gt;</code>.")
+                            else:
+                                stags = [_norm_tag(t) for t in re.split(r"[,;]+", rest) if t.strip()]
+                                try:
+                                    rows = dan_get_json(cfg, "tags.json", {
+                                        "search[name_comma]": ",".join(stags),
+                                        "limit": "20",
+                                        "only": "name,post_count",
+                                    })
+                                    counts = {str(r["name"]): int(r.get("post_count") or 0) for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and r.get("name")}
+                                    missing = [t for t in stags if counts.get(t, 0) <= 0]
+                                except Exception:
+                                    missing = []
+                                if missing:
+                                    _send_admin_msg(
+                                        cfg, chat_id,
+                                        f"❌ Tag(s) not found on Danbooru: <code>{html.escape(', '.join(missing))}</code>\n"
+                                        f"Try <code>/tag series {html.escape(missing[0].replace('_', ' '))}</code> to find the exact official tag."
+                                    )
+                                else:
+                                    auto_ht = " ".join(h for h in (_tag_to_hashtag(s) for s in stags) if h)
+                                    state.set("focus", {
+                                        "bot_preset": "series",
+                                        "series_tags": stags,
+                                        "search_tags": [],
+                                        "default_hashtags": auto_ht,
+                                    })
+                                    apply_state_overrides(cfg, state)
+                                    _queue_action("refreshchars", chat_id)
+                                    _send_admin_msg(
+                                        cfg, chat_id,
+                                        f"✅ Focus switched to series: <code>{html.escape(', '.join(stags))}</code>\n"
+                                        f"Hashtags: <code>{html.escape(auto_ht or '(none)')}</code> · Discovering top characters..."
+                                    )
+                        elif sub == "tags":
+                            if not rest:
+                                _send_admin_msg(cfg, chat_id, "Usage: <code>/focus tags scenery, night_sky</code>")
+                            else:
+                                qtags = [t.strip() for t in re.split(r"[,;]+", rest) if t.strip()]
+                                cur_f = dict(state.get("focus") or {})
+                                cur_f["bot_preset"] = "tags"
+                                cur_f["search_tags"] = qtags
+                                cur_f.setdefault("series_tags", [])
+                                cur_f.setdefault("default_hashtags", "")
+                                state.set("focus", cur_f)
+                                apply_state_overrides(cfg, state)
+                                _send_admin_msg(cfg, chat_id, f"✅ Focus switched to tag mode: <code>{html.escape(', '.join(qtags))}</code>.")
+                        elif sub == "hashtags":
+                            if not rest:
+                                _send_admin_msg(cfg, chat_id, "Usage: <code>/focus hashtags #HonkaiStarRail #HSR</code> or <code>/focus hashtags none</code>")
+                            else:
+                                cur_f = dict(state.get("focus") or {
+                                    "bot_preset": cfg.bot_preset,
+                                    "series_tags": list(cfg.series_tags),
+                                    "search_tags": list(cfg.search_tags),
+                                })
+                                ht_val = "" if rest.lower() == "none" else " ".join(t if t.startswith("#") else "#" + t for t in rest.split())
+                                cur_f["default_hashtags"] = ht_val
+                                state.set("focus", cur_f)
+                                apply_state_overrides(cfg, state)
+                                _send_admin_msg(cfg, chat_id, f"✅ Default hashtags set to <code>{html.escape(ht_val or '(none)')}</code>.")
+                        else:
+                            _send_admin_msg(cfg, chat_id, _build_focus_view(cfg, state))
                 elif cmd == "/profiles":
                     profs = get_profiles(state)
                     active_name, _ = get_active_profile(cfg, state)
@@ -5935,4 +6174,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
