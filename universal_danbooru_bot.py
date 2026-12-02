@@ -2275,8 +2275,8 @@ def parse_gender_overrides(text: str) -> Dict[str, str]:
 
 
 def apply_gender_overrides(cfg: Config, chars: Dict[str, dict]) -> Dict[str, dict]:
-    """Copy of chars with GENDER_OVERRIDES applied (the on-disk cache is left untouched)."""
-    if not cfg.gender_overrides:
+    """Copy of chars with GENDER_OVERRIDES and MASCOT_TAGS applied (on-disk cache untouched)."""
+    if not cfg.gender_overrides and not cfg.mascots:
         return chars
     out = {l: dict(v) for l, v in chars.items()}
     for name, gender in cfg.gender_overrides.items():
@@ -2286,6 +2286,11 @@ def apply_gender_overrides(cfg: Config, chars: Dict[str, dict]) -> Dict[str, dic
             log(f"[WARN] GENDER_OVERRIDES: no character matches '{name}'")
         for l in hit:
             out[l]["gender"] = gender
+    if cfg.mascots:
+        for l, v in out.items():
+            ts = v.get("tags") or []
+            if ts and all(is_mascot_tag(cfg, t) for t in ts):
+                v["gender"] = "mascot"
     return out
 
 
@@ -4365,6 +4370,7 @@ ADMIN_MENU_COMMANDS = [
     {"command": "pool", "description": "Inspect/search cached character pool"},
     {"command": "birthdays", "description": "View or manage custom birthdays"},
     {"command": "genderfix", "description": "Fix character gender: /genderfix <name> <male|female>"},
+    {"command": "mascot", "description": "Manage mascots: /mascot [add|del|clear] <tag>"},
     {"command": "filter", "description": "Add/remove require or exclude tags live"},
     {"command": "approvals", "description": "List pending manual approvals & uncertain writes"},
     {"command": "ban", "description": "Block Danbooru post: /ban <post_id>"},
@@ -5013,7 +5019,7 @@ def _char_pool_counts(cfg: Config) -> Tuple[int, int, int]:
         chars = apply_gender_overrides(cfg, data.get("chars") or {})
         f = sum(1 for v in chars.values() if v.get("gender") == "female")
         m = sum(1 for v in chars.values() if v.get("gender") == "male")
-        u = len(chars) - f - m
+        u = sum(1 for v in chars.values() if v.get("gender") not in ("female", "male", "mascot"))
         return f, m, u
     except Exception:
         return 0, 0, 0
@@ -6036,6 +6042,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/char</code> / <code>/char find &lt;query&gt;</code> — View custom chars or search Danbooru tags",
             "• <code>/char add name=tag1|tag2</code> / <code>/char del &lt;name&gt;</code> — Add/remove custom character",
             "• <code>/genderfix &lt;name&gt; &lt;male|female|clear&gt;</code> — Fix misdetected character gender live",
+            "• <code>/mascot</code> / <code>/mascot add &lt;tag&gt;</code> / <code>del &lt;tag&gt;</code> — View or manage mascot tags live",
             "• <code>/fav</code> / <code>/fav add &lt;name&gt; [weight]</code> / <code>/fav del &lt;name&gt;</code> — Manage favorites",
             "• <code>/birthdays</code> — Today's &amp; upcoming birthdays (next 14 days)",
             "• <code>/birthdays add &lt;name&gt; &lt;MM-DD&gt;</code> / <code>del &lt;name&gt;</code> — Manage custom birthdays live",
@@ -6078,7 +6085,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <b>Posting:</b> <code>/post</code> (supports <code>char</code>, <code>rating</code>, <code>s 3,q 5</code>), <code>/dryrun</code>, <code>/wallpaper</code>, <code>/official</code>, <code>/index</code>",
             "• <b>Live Config:</b> <code>/config</code>, <code>/set &lt;key&gt; &lt;val&gt;</code>, <code>/unset &lt;key&gt;</code>, <code>/resetconfig</code>, <code>/filter</code>",
             "• <b>Focus &amp; Tags:</b> <code>/focus</code> (single or weighted <code>/focus add</code>), <code>/tag</code>, <code>/profiles</code>, <code>/setprofile</code>",
-            "• <b>Chars &amp; Events:</b> <code>/pool</code>, <code>/char</code>, <code>/genderfix</code>, <code>/fav</code>, <code>/birthdays</code>, <code>/refreshchars</code>",
+            "• <b>Chars &amp; Events:</b> <code>/pool</code>, <code>/char</code>, <code>/mascot</code>, <code>/genderfix</code>, <code>/fav</code>, <code>/birthdays</code>, <code>/refreshchars</code>",
             "• <b>Schedule &amp; Queue:</b> <code>/start</code>, <code>/stats</code>, <code>/pause</code>, <code>/resume</code>, <code>/schedule</code>, <code>/skip</code>, <code>/queue</code>, <code>/approvals</code>",
             "• <b>Maintenance:</b> <code>/logs</code>, <code>/ban</code>, <code>/unban</code>, <code>/backup</code>, <code>/restore</code>, <code>/update</code>, <code>/restart</code>",
             "",
@@ -7065,11 +7072,18 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                         else:
                             f_l = sorted(k for k, v in chars.items() if v.get("gender") == "female")
                             m_l = sorted(k for k, v in chars.items() if v.get("gender") == "male")
-                            u_l = sorted(k for k, v in chars.items() if v.get("gender") not in ("female", "male"))
+                            ms_l = sorted(k for k, v in chars.items() if v.get("gender") == "mascot")
+                            u_l = sorted(k for k, v in chars.items() if v.get("gender") not in ("female", "male", "mascot"))
                             sub = args[0].strip().lower() if args else ""
-                            if sub in ("female", "f", "male", "m", "unknown", "u", "?"):
-                                chosen = f_l if sub in ("female", "f") else (m_l if sub in ("male", "m") else u_l)
-                                hdr = "👩 Female" if sub in ("female", "f") else ("👨 Male" if sub in ("male", "m") else "❓ Unknown")
+                            if sub in ("female", "f", "male", "m", "mascot", "mascots", "unknown", "u", "?"):
+                                if sub in ("female", "f"):
+                                    chosen, hdr = f_l, "👩 Female"
+                                elif sub in ("male", "m"):
+                                    chosen, hdr = m_l, "👨 Male"
+                                elif sub in ("mascot", "mascots"):
+                                    chosen, hdr = ms_l, "🐾 Mascot"
+                                else:
+                                    chosen, hdr = u_l, "❓ Unknown"
                                 body = ", ".join(html.escape(x) for x in chosen[:80]) + (f" ... (+{len(chosen) - 80})" if len(chosen) > 80 else "")
                                 _send_admin_msg(cfg, chat_id, f"{hdr} <b>Pool ({len(chosen)})</b>\n\n{body or '<i>(none)</i>'}")
                             elif args:
@@ -7090,8 +7104,9 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                                     f"👥 <b>Character Pool ({len(chars)} total)</b>\n\n"
                                     f"• 👩 Female: <b>{len(f_l)}</b>\n"
                                     f"• 👨 Male: <b>{len(m_l)}</b>\n"
+                                    f"• 🐾 Mascots: <b>{len(ms_l)}</b>\n"
                                     f"• ❓ Unknown: <b>{len(u_l)}</b>\n\n"
-                                    "Inspect: <code>/pool female</code> · <code>/pool male</code> · <code>/pool &lt;name&gt;</code>"
+                                    "Inspect: <code>/pool female</code> · <code>/pool male</code> · <code>/pool mascots</code> · <code>/pool &lt;name&gt;</code>"
                                 )
                 elif cmd in ("/birthdays", "/bday"):
                     sub = args[0].strip().lower() if args else ""
@@ -7163,6 +7178,50 @@ def _admin_command_loop(cfg: Config, hist: History, state: State) -> None:
                             raw_go = ", ".join(f"{k}={v}" for k, v in sorted(go.items()))
                             ok, reply = _set_override(cfg, state, "gender_overrides", raw_go)
                             _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                elif cmd in ("/mascot", "/mascots"):
+                    sub = args[0].strip().lower() if args else ""
+                    if not args:
+                        cur = list(cfg.mascots)
+                        body = ", ".join(f"<code>{html.escape(m)}</code>" for m in cur) if cur else "<i>(none registered)</i>"
+                        _send_admin_msg(
+                            cfg, chat_id,
+                            f"🐾 <b>Registered Mascots ({len(cur)})</b>\n\n"
+                            f"{body}\n\n"
+                            "Manage live:\n"
+                            "• <code>/mascot add pochita, meowy</code>\n"
+                            "• <code>/mascot del pochita</code>\n"
+                            "• <code>/mascot clear</code>"
+                        )
+                    elif sub == "add" and len(args) >= 2:
+                        new_tags = [
+                            _norm_tag(t.strip().lstrip("#"))
+                            for t in re.split(r"[,;\s]+", " ".join(args[1:]))
+                            if t.strip().lstrip("#")
+                        ]
+                        merged = list(dict.fromkeys(list(cfg.mascots) + new_tags))
+                        ok, _ = _set_override(cfg, state, "mascots", ", ".join(merged))
+                        _send_admin_msg(
+                            cfg, chat_id,
+                            f"🐾 Registered mascots ({len(cfg.mascots)}): <code>{html.escape(', '.join(cfg.mascots))}</code>" if ok else "❌ Could not update mascots."
+                        )
+                    elif sub in ("del", "rm", "remove") and len(args) >= 2:
+                        drop = {
+                            _norm_tag(t.strip().lstrip("#"))
+                            for t in re.split(r"[,;\s]+", " ".join(args[1:]))
+                            if t.strip().lstrip("#")
+                        }
+                        kept = [m for m in cfg.mascots if m not in drop]
+                        if len(kept) == len(cfg.mascots):
+                            _send_admin_msg(cfg, chat_id, f"❌ Not found in mascots: <code>{html.escape(', '.join(sorted(drop)))}</code>")
+                        else:
+                            _set_override(cfg, state, "mascots", ", ".join(kept) if kept else "none")
+                            rem_txt = ", ".join(cfg.mascots) if cfg.mascots else "(none)"
+                            _send_admin_msg(cfg, chat_id, f"🗑 Updated mascots: <code>{html.escape(rem_txt)}</code>")
+                    elif sub == "clear":
+                        _set_override(cfg, state, "mascots", "none")
+                        _send_admin_msg(cfg, chat_id, "♻️ Cleared all registered mascots.")
+                    else:
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/mascot</code> · <code>/mascot add meowy</code> · <code>/mascot del pochita</code> · <code>/mascot clear</code>")
                 elif cmd == "/filter":
                     if not args:
                         req_s = ", ".join(sorted(cfg.require)) or "(none)"
@@ -7542,8 +7601,10 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                 chars = apply_gender_overrides(cfg, get_characters(cfg))
                 f_c = sum(1 for v in chars.values() if v.get("gender") == "female")
                 m_c = sum(1 for v in chars.values() if v.get("gender") == "male")
+                ms_c = sum(1 for v in chars.values() if v.get("gender") == "mascot")
+                ms_part = f" / <b>{ms_c}🐾</b>" if ms_c else ""
                 if chat_id:
-                    _send_admin_msg(cfg, chat_id, f"🧹 Character cache rebuilt: <b>{len(chars)}</b> total (<b>{f_c}F / {m_c}M</b>).")
+                    _send_admin_msg(cfg, chat_id, f"🧹 Character cache rebuilt: <b>{len(chars)}</b> total (<b>{f_c}F / {m_c}M</b>{ms_part}).")
             elif action == "update":
                 SESSION_STATS["busy"] = "updating..."
                 last_update_check = _handle_self_update(cfg, last_update_check, force=True, reply_chat=chat_id)
