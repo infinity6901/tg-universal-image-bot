@@ -829,6 +829,7 @@ class Config:
             "index_ids": list(self.index_ids),
             "index_pin": self.index_pin,
             "strict_char": self.strict_char,
+            "mascots": list(self.mascots),
             "gender_overrides": dict(self.gender_overrides),
             "favorites": dict(self.favorites),
             "fav_chance": self.fav_chance,
@@ -4354,6 +4355,7 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
     "active_profile": "active_profile", "profile": "active_profile",
     "discover_max_chars": "discover_max_chars",
     "characters": "characters", "only_chars": "characters",
+    "mascots": "mascots", "mascot_tags": "mascots", "mascot": "mascots",
     "character_tags": "character_tags",
     "strict_char": "strict_char", "strict_character": "strict_char",
     # Filters & quality
@@ -4464,7 +4466,7 @@ _CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 
 _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
     "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
-    "focus": ["bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "character_tags", "strict_char"],
+    "focus": ["bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
     "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
     "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px"],
@@ -4618,6 +4620,11 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
         if "characters" in ov:
             raw_ch = str(ov["characters"] or "").strip()
             cfg.only_chars = [] if (not raw_ch or raw_ch.lower() == "none") else [c.strip() for c in raw_ch.split(",") if c.strip()]
+        if "mascots" in ov:
+            raw_ms = ov["mascots"]
+            parts = raw_ms if isinstance(raw_ms, list) else re.split(r"[,;\n]+", str(raw_ms or ""))
+            cfg.mascots = [_norm_tag(str(t).strip().lstrip("#")) for t in parts
+                           if str(t).strip().lstrip("#") and str(t).strip().lower() != "none"]
         if "character_tags" in ov:
             raw_ct = str(ov["character_tags"] or "").strip()
             cfg.base_alias_text = "" if raw_ct.lower() == "none" else raw_ct
@@ -4834,7 +4841,7 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
         else:
             ov[k] = raw_v
             display_val = raw_v
-    elif k in ("characters", "character_tags", "require_tags", "exclude_tags", "backup_chat_id", "backup_gist_id"):
+    elif k in ("characters", "mascots", "character_tags", "require_tags", "exclude_tags", "backup_chat_id", "backup_gist_id"):
         if v_low in ("none", "clear", "empty"):
             ov[k] = ""
             display_val = "(none)"
@@ -5179,6 +5186,7 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <code>discover_max_chars</code>: <b>{cfg.discover_max_chars}</b>{_m('discover_max_chars')}",
             f"• <code>characters</code>: <code>{_e(ch_txt)}</code>{_m('characters')}",
             f"• <code>strict_char</code>: <b>{_b(cfg.strict_char)}</b>{_m('strict_char')}",
+            f"• <code>mascots</code>: <code>{_e(', '.join(cfg.mascots) if cfg.mascots else '(none)')}</code>{_m('mascots')}",
             f"• <code>character_tags</code>: <b>{'set' if cfg.base_alias_text.strip() else '(none)'}</b>{_m('character_tags')}",
             "",
             "Quick switch: <code>/focus series honkai:_star_rail</code> · <code>/set extra_hashtags #anime</code>",

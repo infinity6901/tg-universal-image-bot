@@ -85,7 +85,7 @@ Keep `.env` private. It contains the bot token and may contain a GitHub token. T
 - `RATING` accepts `g`, `s`, `q`, `e`, comma-separated combinations, or `any`. The default is `g`.
 - `REQUIRE_TAGS` requires every listed tag. Prefix a tag with `-` to exclude it. `EXCLUDE_TAGS` adds exclusions; use `none` to disable its defaults.
 - `MIN_ASPECT` and `MAX_ASPECT` filter width divided by height.
-- `MASCOT_TAGS` (e.g. `pochita`) lists mascot or secondary characters. A post found under a mascot that also tags exactly one real character is credited to that character (hashtag and series hashtag), so Power in a Pochita shirt is posted as `#Power`; a post with only the mascot stays `#Pochita`; a post found under a mascot with two or more real characters is skipped. Searches for the real character are unaffected.
+- `MASCOT_TAGS` (e.g. `pochita`) lists mascot or secondary characters. A post found under a mascot that also tags exactly one real character is credited to that character (hashtag and series hashtag), so Power in a Pochita shirt is posted as `#Power`; a post with only the mascot stays `#Pochita`; a post found under a mascot with two or more real characters is skipped. Searches for the real character are unaffected. Admin DM: `/set mascots pochita`, `/unset mascots`.
 - `ARTIST_CREDIT=1` (default) adds the artist's name to captions; set it to `0` to omit it.
 - `DEFAULT_HASHTAGS` and `EXTRA_HASHTAGS` are channel hashtags; see the hashtag note below.
 - `MIN_SCORE` and `MIN_POSTS` set score and roster discovery thresholds.
