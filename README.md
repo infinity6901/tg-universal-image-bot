@@ -136,6 +136,8 @@ In the admin DM, `/sources` opens source controls. Use `/sources use danbooru,ge
 
 `BIRTHDAYS=1` enables birthday spotlights for the configured roster. Defaults vary: birthdays default on for the Genshin preset or when `CUSTOM_BIRTHDAYS` is set, otherwise off. `CUSTOM_BIRTHDAYS` uses `name=MM-DD; another=MM-DD`. `BIRTHDAY_MESSAGE` supports `{name}` and `{date}`. `BIRTHDAY_IMAGES` controls spotlight size.
 
+Birthday and character spotlight posts use the active profile’s rating, score, size, artist, and tag filters. Multi-tag `/post` searches keep the tag terms joined with separate hashtags in the caption.
+
 ### Reverse image search
 
 Set `SAUCE_LOOKUP_ENABLED=1` to add `/sauce`, `/sfw`, `/nsfw`, `/art`, and `/anime` commands to the same bot and long-polling process. In a private chat, sending an image starts a general source search automatically. In groups, reply to an image with one of the search commands. Results can include SauceNAO source links or trace.moe anime episode/timestamp links. `/sfw` reduces adult database results but cannot guarantee that every result is safe; NSFW titles and tags are spoiler-wrapped by default.
