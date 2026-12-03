@@ -8351,13 +8351,13 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         cfg.ratings = list(eff_ratings)
                         seg_pfilters["ratings"] = list(eff_ratings)
                         narrow = f"rating:{','.join(cfg.ratings)}" if (cfg.ratings and any(r in ("q", "e") for r in cfg.ratings)) else ("solo" if "solo" in seg_pfilters["require"] else "")
-                        d_src = src_ov or random.choice(cfg.sources or ["danbooru"])
+                        d_srcs = [src_ov] if src_ov else (list(cfg.sources) or ["danbooru"])
                         query_tags = _parse_explicit_tag_query(char_q)
                         use_series_check = False
                         batch_gender = ""
                         if query_tags:
                             label = " + ".join(pretty_name(t) for t in query_tags)
-                            qtag = ",".join(query_tags if d_src == "wallhaven" else query_tags[:2])
+                            qtag = ",".join(query_tags[:2])
                             own_tags = None
                         else:
                             chars = apply_gender_overrides(cfg, get_characters(cfg))
@@ -8368,10 +8368,24 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                             use_series_check = bool(label)
                             raw_g = str(chars[label].get("gender") or "").lower() if label else ""
                             batch_gender = raw_g if raw_g in ("female", "male") else ""
-                        posts = fetch_source_posts(cfg, d_src, qtag, "" if query_tags else narrow)
-                        if query_tags and d_src != "wallhaven" and len(query_tags) > 2:
-                            extra = set(query_tags[2:])
-                            posts = [p for p in posts if extra <= {t.lower() for t in str(p.get("tag_string") or "").split()}]
+                        posts = []
+                        for d_src in d_srcs:
+                            source_qtag = (
+                                ",".join(query_tags if d_src == "wallhaven" else query_tags[:2])
+                                if query_tags else qtag
+                            )
+                            try:
+                                source_posts = fetch_source_posts(cfg, d_src, source_qtag, "" if query_tags else narrow)
+                            except Exception as exc:
+                                log(f"[WARN] dry-run source {d_src} failed for '{source_qtag}': {exc}")
+                                continue
+                            if query_tags and d_src != "wallhaven" and len(query_tags) > 2:
+                                extra = set(query_tags[2:])
+                                source_posts = [
+                                    p for p in source_posts
+                                    if extra <= {t.lower() for t in str(p.get("tag_string") or "").split()}
+                                ]
+                            posts.extend(source_posts)
                         ordered_posts = order_posts(cfg, posts, preferred_artists=seg_pfilters.get("preferred_artists"))
                         ok_posts = [
                             p for p in ordered_posts
@@ -8386,7 +8400,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         ]
                         qtag_disp = ", ".join(query_tags) if query_tags else qtag
                         note = (
-                            f"🧪 <b>Dry-run for {html.escape(label or pretty_name(qtag))}</b> (<code>{html.escape(qtag_disp)}</code> · {html.escape(d_src)})\n"
+                            f"🧪 <b>Dry-run for {html.escape(label or pretty_name(qtag))}</b> (<code>{html.escape(qtag_disp)}</code> · {html.escape(', '.join(d_srcs))})\n"
                             f"Found {len(ok_posts)}/{len(posts)} matching posts:\n" + ("\n".join(lines_d) if lines_d else "<i>(none matched)</i>")
                         )
                     else:
