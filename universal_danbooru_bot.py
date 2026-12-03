@@ -2407,7 +2407,7 @@ def apply_gender_overrides(cfg: Config, chars: Dict[str, dict]) -> Dict[str, dic
     """Copy of chars with GENDER_OVERRIDES and MASCOT_TAGS applied (on-disk cache untouched)."""
     if not chars:
         return chars
-    if not chars or (not cfg.gender_overrides and not cfg.mascots):
+    if not cfg.gender_overrides and not cfg.mascots:
         return chars
     out = {l: dict(v) for l, v in chars.items()}
     for name, gender in cfg.gender_overrides.items():
@@ -3142,6 +3142,13 @@ def hashtag(char_tag: str) -> str:
     return "#" + re.sub(r"[\W_]+", "", pretty_name(char_tag))
 
 
+def _char_hashtags(char_tag: str) -> List[str]:
+    if " + " in char_tag:
+        return [h for part in char_tag.split(" + ") for h in ([hashtag(part)] if part.strip() else []) if h != "#"]
+    h = hashtag(char_tag)
+    return [h] if h != "#" else []
+
+
 def series_hashtag(char_tag: str) -> str:
     """'reze_(chainsaw_man)' -> '#chainsaw_man'; tags without a '(series)' suffix give ''."""
     m = re.search(r"_\(([^()]+)\)$", char_tag)
@@ -3186,7 +3193,7 @@ def artist_credit(cfg: Config, items: List["Picked"]) -> str:
 def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: str = "") -> str:
     """HTML caption: '#Mualani #HuTao #Reze #genshin_impact #chainsaw_man' (+ '🎨 artist links').
     Series tags appear only for series present; `prefix` (e.g. '🎂') goes in front."""
-    parts = ([prefix] if prefix else []) + [hashtag(i.char_tag) for i in items]
+    parts = ([prefix] if prefix else []) + [h for i in items for h in _char_hashtags(i.char_tag)]
     parts += [item_series_hashtag(i, cfg) for i in items]
     if cfg.default_hashtags:
         parts += cfg.default_hashtags.split()
@@ -3816,19 +3823,29 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
     orig_ratings = list(cfg.ratings)
     try:
         claimed: Set[int] = set()
+        recent_artists: Set[str] = set()
+        used_tags: Set[str] = set()
+        _, prof = get_active_profile(cfg, state)
+        pfilters = profile_filters(cfg, prof)
         tags = list(info["tags"])
         query_tags = list(info.get("_query_tags") or [])
-        plan = rating_plan if rating_plan else [(list(cfg.ratings), cfg.bday_count)]
+        use_series_check = (kind_label == "birthday") or (not query_tags and bool(info.get("_in_roster")))
+        raw_gender = str(info.get("gender") or "").lower()
+        batch_gender = raw_gender if (not query_tags and raw_gender in ("female", "male")) else ""
+        default_ratings = list(pfilters["ratings"]) if pfilters.get("ratings") else list(cfg.ratings)
+        plan = rating_plan if rating_plan else [(default_ratings, cfg.bday_count)]
         for seg_ratings, seg_cnt in plan:
             if STOP.is_set() or seg_cnt <= 0:
                 continue
             cfg.ratings = list(seg_ratings)
+            seg_pfilters = dict(pfilters)
+            seg_pfilters["ratings"] = list(seg_ratings)
             seg_target = len(picked) + seg_cnt
             # If searching for explicit/questionable (or non-default ratings), let Danbooru filter by rating directly
             if seg_ratings and any(r in ("q", "e") for r in seg_ratings):
                 narrow = f"rating:{','.join(seg_ratings)}"
             else:
-                narrow = "solo" if "solo" in cfg.require else ""
+                narrow = "solo" if "solo" in seg_pfilters["require"] else ""
             for _ in range(14):                              # random samples until this segment is full
                 if len(picked) >= seg_target or STOP.is_set():
                     break
@@ -3851,13 +3868,29 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                     continue
                 time.sleep(1)
                 own_tags = None if query_tags else set(tags)
-                ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, own_tags, state=state)]
+                ok = [
+                    p for p in posts
+                    if post_is_acceptable(
+                        cfg, hist, claimed, p, own_tags, pfilters=seg_pfilters, state=state,
+                        series_check=use_series_check, batch_gender=batch_gender, used_tags=used_tags,
+                    )
+                ]
                 log(f"[INFO] {label} ({tag}): {len(posts)} posts fetched, {len(ok)} pass the filters, "
-                    f"{sum(1 for p in ok if choose_variant(cfg, p))} sendable")
+                    f"{sum(1 for p in ok if choose_variant(cfg, p, pfilters=seg_pfilters))} sendable")
                 while len(picked) < seg_target:
-                    item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, own_tags, state=state)
+                    item = _pick_from(
+                        cfg, hist, claimed, posts, tmp_root, label, tag, own_tags,
+                        pfilters=seg_pfilters, recent_artists=recent_artists, state=state,
+                        series_check=use_series_check, batch_gender=batch_gender, used_tags=used_tags,
+                    )
                     if not item:
                         break
+                    if not query_tags:
+                        prev_tag = item.tag
+                        reattribute_mascot(cfg, item)
+                        if item.tag != prev_tag:
+                            used_tags.add(item.tag.lower())
+                    recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
                     picked.append(item)
         if not picked:
             log(f"[WARN] no images for {label}'s {kind_label}")
@@ -6552,11 +6585,11 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/post reze_(chainsaw_man) q 5</code> — Spotlight filtered to rating <code>q</code>",
             "• <code>/post reze_(chainsaw_man) s,q 5</code> — Combined ratings (<code>s</code> or <code>q</code>)",
             "• <code>/post reze_(chainsaw_man) s 3,q 5</code> — Multi-rating counts (3 <code>s</code> + 5 <code>q</code>)",
+            "• <code>/post reze, swimsuit q 5</code> — Multi-tag AND search (use <code>,</code> or <code>+</code>)",
             "• <code>/post s 3,q 5</code> — Normal batch with per-rating counts",
             "• <code>/post from wallhaven cyberpunk 3</code> — Post from a specific source (<code>danbooru|yandere|konachan|gelbooru|wallhaven</code>)",
-            "• <code>/wallpaper [pc|mobile] [from &lt;source&gt;]</code> — Trigger wallpaper drop (optional source)",
+            "• <code>/wallpaper [pc|mobile] [from &lt;source&gt;]</code> — Trigger uncompressed wallpaper drop (optional source)",
             "• <code>/dryrun [same args as /post]</code> — Test picks &amp; see scores/IDs in DM without sending",
-            "• <code>/wallpaper [pc|mobile]</code> — Trigger an uncompressed wallpaper drop",
             "• <code>/official</code> — Check HoYoLAB official feed right now",
             "• <code>/index</code> — Publish or edit channel #tag index post(s)",
         ]
@@ -6632,6 +6665,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/backup</code> — Push snapshot to GitHub Gist + send portable <code>.zip</code>",
             "• <code>/restore gist</code> — Restore <code>data/</code> from GitHub Gist and restart",
             "• Send/reply <code>.zip</code> with <code>/restore</code> — Restore <code>data/</code> from backup zip",
+            "• <code>/credentials</code> — Manage local API keys &amp; source URLs (excluded from backups)",
             "• <code>/update</code> — Pull latest script from GitHub and restart",
             "• <code>/restart</code> — Restart bot process cleanly",
         ]
@@ -6641,12 +6675,12 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "",
             "Everything from <code>.env</code> (except tokens/secrets) can be controlled live from this DM:",
             "",
-            "• <b>Posting:</b> <code>/post</code> (supports <code>char</code>, <code>rating</code>, <code>s 3,q 5</code>), <code>/dryrun</code>, <code>/wallpaper</code>, <code>/official</code>, <code>/index</code>",
+            "• <b>Posting:</b> <code>/post</code> (supports <code>char</code>, <code>tag1, tag2</code>, <code>rating</code>, <code>s 3,q 5</code>), <code>/dryrun</code>, <code>/wallpaper</code>, <code>/official</code>, <code>/index</code>",
             "• <b>Live Config:</b> <code>/config</code>, <code>/set &lt;key&gt; &lt;val&gt;</code>, <code>/unset &lt;key&gt;</code>, <code>/resetconfig</code>, <code>/filter</code>",
             "• <b>Focus &amp; Tags:</b> <code>/focus</code> (single or weighted <code>/focus add</code>), <code>/tag</code>, <code>/profiles</code>, <code>/setprofile</code>",
             "• <b>Chars &amp; Events:</b> <code>/pool</code>, <code>/char</code>, <code>/mascot</code>, <code>/genderfix</code>, <code>/fav</code>, <code>/birthdays</code>, <code>/refreshchars</code>",
             "• <b>Schedule &amp; Queue:</b> <code>/start</code>, <code>/stats</code>, <code>/pause</code>, <code>/resume</code>, <code>/schedule</code>, <code>/skip</code>, <code>/queue</code>, <code>/approvals</code>",
-            "• <b>Maintenance:</b> <code>/logs</code>, <code>/ban</code>, <code>/unban</code>, <code>/backup</code>, <code>/restore</code>, <code>/update</code>, <code>/restart</code>",
+            "• <b>Maintenance:</b> <code>/logs</code>, <code>/credentials</code>, <code>/ban</code>, <code>/unban</code>, <code>/backup</code>, <code>/restore</code>, <code>/update</code>, <code>/restart</code>",
             "",
             "Tap a topic below for full syntax &amp; examples, or run <code>/help all</code>.",
         ]
@@ -8147,7 +8181,8 @@ def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, 
         label = next((l for l, v in chars.items()
                       if l.lower() == want or {default_tag(want), _norm_tag(want)} & set(v["tags"])), None)
         if label:
-            info = chars[label]
+            info = dict(chars[label])
+            info["_in_roster"] = True
         else:
             resolved_tag = default_tag(want, cfg.series_tags)
             try:
@@ -8205,22 +8240,48 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                             total_picked += run_once(cfg, hist, dry_run=True, state=state, count_override=(rc or want), source_override=src_ov)
                         note = f"🧪 Dry-run picked <b>{total_picked}</b> image(s) (see <code>/logs</code> for exact post IDs)."
                     elif char_q:
-                        eff_ratings = r_plan[0][0] if r_plan else list(cfg.ratings)
+                        _, prof = get_active_profile(cfg, state)
+                        seg_pfilters = profile_filters(cfg, prof)
+                        eff_ratings = r_plan[0][0] if r_plan else (list(seg_pfilters["ratings"]) if seg_pfilters.get("ratings") else list(cfg.ratings))
                         cfg.ratings = list(eff_ratings)
-                        chars = apply_gender_overrides(cfg, get_characters(cfg))
-                        want_low = char_q.lower()
-                        label = next((l for l, v in chars.items() if l.lower() == want_low or {default_tag(want_low), _norm_tag(want_low)} & set(v["tags"])), None)
-                        qtag = random.choice(chars[label]["tags"]) if label else default_tag(want_low, cfg.series_tags)
-                        narrow = f"rating:{','.join(cfg.ratings)}" if (cfg.ratings and any(r in ("q", "e") for r in cfg.ratings)) else ("solo" if "solo" in cfg.require else "")
+                        seg_pfilters["ratings"] = list(eff_ratings)
+                        narrow = f"rating:{','.join(cfg.ratings)}" if (cfg.ratings and any(r in ("q", "e") for r in cfg.ratings)) else ("solo" if "solo" in seg_pfilters["require"] else "")
                         d_src = src_ov or random.choice(cfg.sources or ["danbooru"])
-                        posts = fetch_source_posts(cfg, d_src, qtag, narrow)
-                        ok_posts = [p for p in posts if post_is_acceptable(cfg, hist, set(), p, {qtag}, state=state) and choose_variant(cfg, p)]
+                        query_tags = _parse_explicit_tag_query(char_q)
+                        use_series_check = False
+                        batch_gender = ""
+                        if query_tags:
+                            label = " + ".join(pretty_name(t) for t in query_tags)
+                            qtag = ",".join(query_tags if d_src == "wallhaven" else query_tags[:2])
+                            own_tags = None
+                        else:
+                            chars = apply_gender_overrides(cfg, get_characters(cfg))
+                            want_low = char_q.lower()
+                            label = next((l for l, v in chars.items() if l.lower() == want_low or {default_tag(want_low), _norm_tag(want_low)} & set(v["tags"])), None)
+                            qtag = random.choice(chars[label]["tags"]) if label else default_tag(want_low, cfg.series_tags)
+                            own_tags = set(chars[label]["tags"]) if label else {qtag}
+                            use_series_check = bool(label)
+                            raw_g = str(chars[label].get("gender") or "").lower() if label else ""
+                            batch_gender = raw_g if raw_g in ("female", "male") else ""
+                        posts = fetch_source_posts(cfg, d_src, qtag, "" if query_tags else narrow)
+                        if query_tags and d_src != "wallhaven" and len(query_tags) > 2:
+                            extra = set(query_tags[2:])
+                            posts = [p for p in posts if extra <= {t.lower() for t in str(p.get("tag_string") or "").split()}]
+                        ordered_posts = order_posts(cfg, posts, preferred_artists=seg_pfilters.get("preferred_artists"))
+                        ok_posts = [
+                            p for p in ordered_posts
+                            if post_is_acceptable(
+                                cfg, hist, set(), p, own_tags, pfilters=seg_pfilters, state=state,
+                                series_check=use_series_check, batch_gender=batch_gender,
+                            ) and choose_variant(cfg, p, pfilters=seg_pfilters)
+                        ]
                         lines_d = [
                             f"• <code>{p.get('_raw_id') or p['id']}</code> [{html.escape(str(p.get('_source') or d_src))}] · rating <b>{p.get('rating')}</b> · score <b>{p.get('score')}</b> · {p.get('image_width')}×{p.get('image_height')}"
                             for p in ok_posts[:want]
                         ]
+                        qtag_disp = ", ".join(query_tags) if query_tags else qtag
                         note = (
-                            f"🧪 <b>Dry-run for {html.escape(label or pretty_name(qtag))}</b> (<code>{html.escape(qtag)}</code> · {html.escape(d_src)})\n"
+                            f"🧪 <b>Dry-run for {html.escape(label or pretty_name(qtag))}</b> (<code>{html.escape(qtag_disp)}</code> · {html.escape(d_src)})\n"
                             f"Found {len(ok_posts)}/{len(posts)} matching posts:\n" + ("\n".join(lines_d) if lines_d else "<i>(none matched)</i>")
                         )
                     else:
