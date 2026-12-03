@@ -1,6 +1,6 @@
 # Universal Danbooru Telegram Bot
 
-A Python bot that discovers images from Danbooru and publishes them to a Telegram chat or channel. It can run as a one-shot job or as a long-running scheduler, and it supports character rosters, arbitrary tag themes, content profiles, manual approval, wallpaper drops, birthday posts, HoYoLAB official posts, backups, an admin dashboard, and optional reverse image search.
+A Python bot that discovers images from Danbooru and other booru/wallpaper sources and publishes them to a Telegram chat or channel. It can run as a one-shot job or as a long-running scheduler, and it supports character rosters, arbitrary tag themes, content profiles, manual approval, wallpaper drops, birthday posts, HoYoLAB official posts, backups, an admin dashboard, and optional reverse image search.
 
 The project is `universal_danbooru_bot.py`. It uses only the Python standard library; there is no `pip install` step and no database server. The minimum supported version is Python 3.8.
 
@@ -9,6 +9,7 @@ The project is `universal_danbooru_bot.py`. It uses only the Python standard lib
 ## Features
 
 - Pulls random, filtered Danbooru posts and avoids posts already recorded in local history.
+- Can also fetch from Yande.re, Konachan, Gelbooru, and Wallhaven, with separate source lists for regular posts and wallpapers.
 - Supports Genshin defaults, auto-discovered series rosters, custom character tags, and general search tag themes.
 - Builds Telegram albums of up to 10 images, or sends individual documents.
 - Filters by rating, score, required/excluded tags, aspect ratio, size, and optionally character exclusivity.
@@ -115,11 +116,21 @@ Set `QUIET_HOURS=23:30-07:00` to pause scheduled publishing overnight; ranges ca
 
 Set `ADMIN_USER_ID` to enable private admin commands and dashboard buttons. `APPROVAL_MODE=manual` sends candidate previews to the admin for approval before publication. Admin ID values may be separated with commas or whitespace.
 
-Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`, `/wallpaper`, `/official`, `/index`, `/pause`, `/resume`, `/queue`, `/retry`, `/config`, `/profiles`, `/setprofile`, `/set`, `/fav`, `/char`, `/ban`, `/backup`, `/restore`, and `/update`. The exact command list is also shown by `/help` in Telegram. Destructive operations use confirmation buttons.
+Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`, `/wallpaper`, `/sources`, `/credentials`, `/official`, `/index`, `/pause`, `/resume`, `/queue`, `/retry`, `/config`, `/profiles`, `/setprofile`, `/set`, `/fav`, `/char`, `/ban`, `/backup`, `/restore`, and `/update`. The exact command list is also shown by `/help` in Telegram. Destructive operations use confirmation buttons.
+
+`/credentials` manages source API settings in the admin DM. Use `/credentials set gelbooru_user_id 12345` or `/credentials set gelbooru_api_key YOUR_KEY`; `/credentials` lists configured values in masked form, and `/credentials clear <key>` removes a saved override. Supported settings include Danbooru login/key/URL, Gelbooru user ID/key/URL, and Wallhaven API key/URL. Values are stored locally in `DATA_DIR/admin_credentials.json` and excluded from Gist and ZIP backups. Clearing an override restores the corresponding environment setting.
 
 ### Wallpapers and birthdays
 
 `WALLPAPER_PER_DAY=0` disables scheduled wallpaper drops. `WALLPAPER_HOUR` accepts `9`, `09:30`, `6:30 am`, or `18:45`; multiple daily drops are spaced through the day. `WALLPAPER_TYPE` chooses `pc` or `mobile`. `WALLPAPER_SEND=both` sends a preview and then the original file; `document` sends only the original. `WALLPAPER_MAX_MB` and `WALLPAPER_MIN_PX` filter candidates.
+
+### Image sources
+
+`SOURCES` accepts a comma-separated mix of `danbooru`, `yandere`, `konachan`, `gelbooru`, and `wallhaven`. Danbooru is the default; the bot randomly chooses among enabled sources for each search. `WALLPAPER_SOURCES` optionally selects a separate source mix for scheduled wallpaper drops; blank follows `SOURCES`.
+
+Yande.re and Konachan use their Moebooru-compatible APIs. Gelbooru accepts `GELBOORU_USER_ID` and `GELBOORU_API_KEY` for authenticated requests. Wallhaven uses `WALLHAVEN_API_KEY` for API access and NSFW results. Per-source URLs can be set with `DANBOORU_URL`, `YANDERE_URL`, `KONACHAN_URL`, `GELBOORU_URL`, and `WALLHAVEN_URL`.
+
+In the admin DM, `/sources` opens source controls. Use `/sources use danbooru,gelbooru` for ordinary posting sources and `/sources wp wallhaven,konachan` for wallpaper sources. A one-off command can select a source, for example `/post from gelbooru furina 3` or `/wallpaper pc from wallhaven`.
 
 `BIRTHDAYS=1` enables birthday spotlights for the configured roster. Defaults vary: birthdays default on for the Genshin preset or when `CUSTOM_BIRTHDAYS` is set, otherwise off. `CUSTOM_BIRTHDAYS` uses `name=MM-DD; another=MM-DD`. `BIRTHDAY_MESSAGE` supports `{name}` and `{date}`. `BIRTHDAY_IMAGES` controls spotlight size.
 
@@ -218,6 +229,7 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 - Self-update is code execution by design. A configured SHA-256 pin verifies the exact script; leaving it blank skips that integrity check.
 - A Gist backup may contain bot history, configuration overrides, chat identifiers, and queue records. Keep the Gist private and protect its token.
 - Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
+- Admin-managed source credentials are stored in `DATA_DIR/admin_credentials.json`, which is not included in backups. Telegram retains the `/credentials set ...` message in the admin chat; delete that message after setting a secret if you do not want it kept in chat history.
 
 ## Repository contents
 
