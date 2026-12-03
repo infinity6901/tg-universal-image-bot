@@ -641,6 +641,13 @@ def _norm_source(name: str) -> str:
     return _SOURCE_ALIASES.get((name or "").strip().lower(), "")
 
 
+def _source_fallback_order(sources: List[str]) -> List[str]:
+    """Keep Danbooru primary; prefer Gelbooru, then Konachan, for fallback searches."""
+    priority = {"danbooru": 0, "gelbooru": 1, "konachan": 2, "yandere": 3, "wallhaven": 4}
+    normalized = list(dict.fromkeys(_norm_source(source) for source in sources if _norm_source(source)))
+    return sorted(normalized, key=lambda source: priority.get(source, len(priority)))
+
+
 def parse_sources_list(raw: str) -> List[str]:
     out: List[str] = []
     for tok in re.split(r"[,;\s]+", raw or ""):
@@ -3421,8 +3428,7 @@ def _pick_from_active_sources(
     used_tags: Optional[Set[str]] = None, narrow: str = "",
 ) -> Optional[Picked]:
     """Try each active source until one yields a downloadable post that passes local filters."""
-    order = list(dict.fromkeys(sources)) or ["danbooru"]
-    random.shuffle(order)
+    order = _source_fallback_order(sources) or ["danbooru"]
     for index, source in enumerate(order):
         source_query = query_tag
         try:
@@ -3521,8 +3527,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 qtag = random.choice(search_tags)
                 ctag = qtag.split()[0]
                 lbl = pretty_name(ctag)
-                source_order = list(dict.fromkeys(active_sources)) or ["danbooru"]
-                random.shuffle(source_order)
+                source_order = _source_fallback_order(active_sources) or ["danbooru"]
                 for source_index, source in enumerate(source_order):
                     try:
                         posts = fetch_source_posts(cfg, source, qtag, narrow=g_narrow)
@@ -4003,8 +4008,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                     break
                 own_tags = None if query_tags else set(tags)
                 tag = ",".join(query_tags[:2]) if query_tags else random.choice(tags)
-                source_order = list(dict.fromkeys(b_srcs)) or ["danbooru"]
-                random.shuffle(source_order)
+                source_order = _source_fallback_order(b_srcs) or ["danbooru"]
                 for source_index, source in enumerate(source_order):
                     source_tag = (
                         ",".join(query_tags if source == "wallhaven" else query_tags[:2])
@@ -8397,7 +8401,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         cfg.ratings = list(eff_ratings)
                         seg_pfilters["ratings"] = list(eff_ratings)
                         narrow = f"rating:{','.join(cfg.ratings)}" if (cfg.ratings and any(r in ("q", "e") for r in cfg.ratings)) else ("solo" if "solo" in seg_pfilters["require"] else "")
-                        d_srcs = [src_ov] if src_ov else (list(cfg.sources) or ["danbooru"])
+                        d_srcs = _source_fallback_order([src_ov] if src_ov else (list(cfg.sources) or ["danbooru"])) or ["danbooru"]
                         query_tags = _parse_explicit_tag_query(char_q)
                         use_series_check = False
                         batch_gender = ""
