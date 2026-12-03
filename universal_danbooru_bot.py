@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 103619)
-Total output lines: 8017
-
 #!/usr/bin/env python3
 r"""
 universal_danbooru_bot.py — Universal Danbooru -> Telegram poster (low-resource edition)
@@ -2282,6 +2279,10 @@ def parse_gender_overrides(text: str) -> Dict[str, str]:
 
 def apply_gender_overrides(cfg: Config, chars: Dict[str, dict]) -> Dict[str, dict]:
     """Copy of chars with GENDER_OVERRIDES and MASCOT_TAGS applied (on-disk cache untouched)."""
+    # Overrides can be applied before the character roster has been loaded. Avoid
+    # warning that every configured name is missing until there is data to check.
+    if not chars:
+        return chars
     if not cfg.gender_overrides and not cfg.mascots:
         return chars
     out = {l: dict(v) for l, v in chars.items()}
@@ -4245,7 +4246,300 @@ def restore_from_gist(cfg: Config) -> List[str]:
         parsed_raw_url = urllib.parse.urlsplit(raw_url)
         if parsed_raw_url.scheme != "https" or (parsed_raw_url.hostname or "").lower() != "gist.githubusercontent.com":
             raise ValueError("Gist raw URL must use HTTPS on gist.githubusercontent.com")
-        rreq = urllib.reque…3619 tokens truncated…ting", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
+        rreq = urllib.request.Request(raw_url, headers=_gist_headers(cfg))
+        with urllib.request.urlopen(rreq, timeout=30) as rr:
+            raw_text = _read_bounded_response(rr, MAX_GIST_RESPONSE_BYTES, "gist.githubusercontent.com").decode("utf-8")
+    else:
+        raw_text = str(finfo.get("content") or "")
+    payload = json.loads(raw_text)
+    restored = apply_backup_payload(cfg, payload)
+    log(f"[BACKUP] restored {', '.join(restored)} from Gist ({cfg.backup_gist_file})")
+    return restored
+
+
+def maybe_auto_restore_gist(cfg: Config) -> None:
+    """On a fresh/wiped container (no history.json yet), auto-restore from Gist before loading state."""
+    if not (cfg.backup_gist_id and cfg.github_token):
+        return
+    if (cfg.data_dir / "history.json").is_file():
+        return
+    try:
+        restored = restore_from_gist(cfg)
+        if restored:
+            log(f"[INFO] fresh container auto-restored from Gist: {', '.join(restored)}")
+    except FileNotFoundError:
+        log(f"[INFO] Gist has no '{cfg.backup_gist_file}' yet; starting fresh")
+    except Exception as exc:
+        log(f"[WARN] Gist auto-restore skipped: {exc}")
+
+
+def create_backup_zip(cfg: Config, dest_zip: Path) -> List[str]:
+    """Create a portable .zip archive of data/ JSON files."""
+    added: List[str] = []
+    with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in BACKUP_DATA_FILES:
+            fpath = cfg.data_dir / fname
+            if fpath.is_file():
+                zf.write(fpath, arcname=fname)
+                added.append(fname)
+    return added
+
+
+def restore_from_zip(cfg: Config, zip_path: Path) -> List[str]:
+    """Validate and extract backup JSON files from a .zip archive into cfg.data_dir."""
+    max_entry = 25 * 1024 * 1024
+    max_total = 50 * 1024 * 1024
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    parsed_files: Dict[str, dict] = {}
+    total_uncompressed = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for fname in BACKUP_DATA_FILES:
+            try:
+                zinfo = zf.getinfo(fname)
+            except KeyError:
+                continue
+            if zinfo.file_size > max_entry or total_uncompressed + zinfo.file_size > max_total:
+                raise ValueError(f"backup entry '{fname}' exceeds safe decompressed size limit")
+            buf = bytearray()
+            with zf.open(zinfo, "r") as ef:
+                while True:
+                    chunk = ef.read(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if len(buf) > max_entry or total_uncompressed + len(buf) > max_total:
+                        raise ValueError(f"backup entry '{fname}' exceeds safe decompressed size limit")
+            total_uncompressed += len(buf)
+            parsed = json.loads(buf.decode("utf-8"))
+            if isinstance(parsed, dict):
+                parsed_files[fname] = parsed
+    restored: List[str] = []
+    for fname, parsed in parsed_files.items():
+        _atomic_write_json(cfg.data_dir / fname, parsed)
+        restored.append(fname)
+    if not restored:
+        raise ValueError("zip contained no valid history.json / state.json / characters.json")
+    return restored
+
+
+def _download_tg_file(cfg: Config, file_id: str, dest: Path, max_bytes: int = 20 * 1024 * 1024) -> None:
+    info = tg_call(cfg, "getFile", {"file_id": file_id})
+    fpath = str((info or {}).get("file_path") or "")
+    if not fpath:
+        raise RuntimeError("Telegram getFile returned no file_path")
+    url = f"{cfg.tg_api}/file/bot{cfg.token}/{fpath}"
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        total = 0
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise TooBig("backup file too large")
+                fh.write(chunk)
+
+
+# --------------------------------------------------------------------------------------
+# Interactive Admin DM Dashboard & Command Suite (stdlib only, persisted in state.json)
+# --------------------------------------------------------------------------------------
+
+ADMIN_MENU_COMMANDS = [
+    {"command": "start", "description": "Open interactive control dashboard"},
+    {"command": "status", "description": "Show live bot status & controls"},
+    {"command": "stats", "description": "Show daily/weekly analytics & health"},
+    {"command": "post", "description": "Post now: /post [character] [count]"},
+    {"command": "wallpaper", "description": "Send wallpaper: /wallpaper [pc|mobile]"},
+    {"command": "official", "description": "Check HoYoLAB official posts now"},
+    {"command": "index", "description": "Publish/refresh channel #tag index"},
+    {"command": "pause", "description": "Pause scheduled posting"},
+    {"command": "resume", "description": "Resume scheduled posting"},
+    {"command": "set", "description": "Live override any setting: /set <key> <value>"},
+    {"command": "unset", "description": "Revert one setting to .env: /unset <key>"},
+    {"command": "config", "description": "Interactive config browser & live overrides"},
+    {"command": "resetconfig", "description": "Clear live overrides back to .env"},
+    {"command": "fav", "description": "Favorites: /fav [add|del] <name> [w]"},
+    {"command": "schedule", "description": "View daily schedule, quiet hours & limits"},
+    {"command": "queue", "description": "View pending & failed content queue"},
+    {"command": "retry", "description": "Retry all failed queue items"},
+    {"command": "clearqueue", "description": "Clear pending content queue (with confirm)"},
+    {"command": "skip", "description": "Skip the next scheduled slot"},
+    {"command": "focus", "description": "View/switch bot focus: /focus [series|tags|genshin|all|hashtags|reset]"},
+    {"command": "tag", "description": "Search official Danbooru tags: /tag [series|char|artist|general] <query>"},
+    {"command": "profiles", "description": "List content tag profiles"},
+    {"command": "setprofile", "description": "Switch active profile: /setprofile <name>"},
+    {"command": "char", "description": "Custom chars: /char [add|del|find] ..."},
+    {"command": "logs", "description": "Show recent logs: /logs [count]"},
+    {"command": "refreshchars", "description": "Rebuild character/gender cache"},
+    {"command": "dryrun", "description": "Preview what /post would pick without sending"},
+    {"command": "pool", "description": "Inspect/search cached character pool"},
+    {"command": "birthdays", "description": "View or manage custom birthdays"},
+    {"command": "genderfix", "description": "Fix character gender: /genderfix <name> <male|female>"},
+    {"command": "mascot", "description": "Manage mascots: /mascot [add|del|clear] <tag>"},
+    {"command": "filter", "description": "Add/remove require or exclude tags live"},
+    {"command": "approvals", "description": "List pending manual approvals & uncertain writes"},
+    {"command": "ban", "description": "Block Danbooru post: /ban <post_id>"},
+    {"command": "unban", "description": "Unblock Danbooru post: /unban <post_id>"},
+    {"command": "backup", "description": "Backup data/ to Gist + Telegram .zip"},
+    {"command": "restore", "description": "Restore from Gist or backup .zip"},
+    {"command": "update", "description": "Pull latest script & restart now"},
+    {"command": "restart", "description": "Restart bot process"},
+    {"command": "help", "description": "Interactive detailed command reference"},
+]
+
+_RATING_WORDS = {
+    "general": "g", "safe": "g", "sfw": "g",
+    "sensitive": "s", "questionable": "q", "explicit": "e",
+}
+
+
+# Env-only secrets/bootstrap keys (never stored in state.json or Gist/ZIP backups)
+_ENV_ONLY_KEYS = {
+    "telegram_bot_token", "token", "admin_user_id", "admin_ids",
+    "danbooru_login", "danbooru_api_key", "login", "api_key",
+    "github_token", "self_update", "self_update_url", "self_update_sha256",
+    "self_update_hours", "data_dir", "port", "run_mode", "publish",
+    "telegram_api", "danbooru_url", "tz",
+}
+
+# Maps short keys AND exact .env variable names (lowercased) -> canonical override key
+_OVERRIDE_ALIASES: Dict[str, str] = {
+    # Schedule & delivery
+    "interval": "interval", "interval_minutes": "interval",
+    "count": "count", "images_per_run": "count",
+    "schedule_slots": "schedule_slots", "slots": "schedule_slots",
+    "quiet_hours": "quiet_hours",
+    "daily_limit": "daily_limit", "daily_post_limit": "daily_limit",
+    "missed_slot_policy": "missed_slot_policy",
+    "send_as": "send_as",
+    "approval_mode": "approval_mode", "approval": "approval_mode",
+    "chat_id": "chat_id", "telegram_chat_id": "chat_id",
+    "max_mb": "max_mb",
+    "max_history": "max_history",
+    # Focus & discovery
+    "bot_preset": "bot_preset", "preset": "bot_preset",
+    "series_tags": "series_tags", "series": "series_tags",
+    "search_tags": "search_tags",
+    "default_hashtags": "default_hashtags",
+    "extra_hashtags": "extra_hashtags", "hashtags": "extra_hashtags",
+    "active_profile": "active_profile", "profile": "active_profile",
+    "discover_max_chars": "discover_max_chars",
+    "characters": "characters", "only_chars": "characters",
+    "mascots": "mascots", "mascot_tags": "mascots", "mascot": "mascots",
+    "character_tags": "character_tags",
+    "strict_char": "strict_char", "strict_character": "strict_char",
+    # Filters & quality
+    "rating": "rating", "ratings": "rating",
+    "min_score": "min_score",
+    "min_posts": "min_posts",
+    "require_tags": "require_tags", "require": "require_tags",
+    "exclude_tags": "exclude_tags", "exclude": "exclude_tags",
+    "min_aspect": "min_aspect",
+    "max_aspect": "max_aspect",
+    "score_weight": "score_weight", "score_power": "score_weight",
+    "artist_credit": "artist_credit",
+    # Gender & favorites
+    "gender": "gender",
+    "female_chance": "female_chance",
+    "male_chance": "male_chance",
+    "max_streak": "max_streak", "gender_max_streak": "max_streak",
+    "gender_overrides": "gender_overrides",
+    "favorites": "favorites",
+    "fav_chance": "fav_chance", "favorites_chance": "fav_chance",
+    "fav_min": "fav_min", "favorites_min": "fav_min",
+    "fav_max": "fav_max", "favorites_max": "fav_max",
+    # Wallpapers
+    "wp_per_day": "wp_per_day", "wallpaper_per_day": "wp_per_day",
+    "wp_hour": "wp_hour", "wallpaper_hour": "wp_hour",
+    "wp_type": "wp_type", "wallpaper_type": "wp_type",
+    "wp_count": "wp_count", "wallpaper_count": "wp_count",
+    "wp_send": "wp_send", "wallpaper_send": "wp_send",
+    "wp_max_mb": "wp_max_mb", "wallpaper_max_mb": "wp_max_mb",
+    "wp_min_px": "wp_min_px", "wallpaper_min_px": "wp_min_px",
+    # Birthdays & HoYoLAB
+    "birthdays": "birthdays",
+    "bday_hour": "bday_hour", "birthday_hour": "bday_hour",
+    "bday_message": "bday_message", "birthday_message": "bday_message",
+    "bday_count": "bday_count", "birthday_images": "bday_count",
+    "custom_birthdays": "custom_birthdays",
+    "hoyolab_official": "hoyolab_official",
+    "hoyolab_birthdays": "hoyolab_birthdays",
+    "hoyolab_calendars": "hoyolab_calendars",
+    "hoyolab_specials": "hoyolab_specials",
+    "hoyolab_wallpapers": "hoyolab_wallpapers",
+    "hoyolab_uid": "hoyolab_uid",
+    "hoyolab_interval": "hoyolab_interval", "hoyolab_interval_minutes": "hoyolab_interval",
+    # Index & Backups
+    "index_posts": "index_posts",
+    "index_ids": "index_ids", "index_message_ids": "index_ids",
+    "index_pin": "index_pin",
+    "backup_hours": "backup_hours", "backup_interval_hours": "backup_hours",
+    "backup_chat_id": "backup_chat_id",
+    "backup_gist_id": "backup_gist_id",
+    "backup_gist_file": "backup_gist_file",
+}
+
+_WAKE_TRIGGER_KEYS = {
+    "interval", "schedule_slots", "quiet_hours", "wp_per_day", "wp_hour",
+    "birthdays", "bday_hour", "hoyolab_official", "hoyolab_interval", "backup_hours",
+}
+
+_BOOL_OVERRIDE_MAP: Dict[str, str] = {
+    "strict_char": "strict_char",
+    "artist_credit": "artist_credit",
+    "birthdays": "birthdays",
+    "hoyolab_official": "hoyolab_official",
+    "hoyolab_birthdays": "hoyolab_birthdays",
+    "hoyolab_calendars": "hoyolab_calendars",
+    "hoyolab_specials": "hoyolab_specials",
+    "hoyolab_wallpapers": "hoyolab_wallpapers",
+    "index_posts": "index_posts",
+    "index_pin": "index_pin",
+}
+
+_INT_OVERRIDE_SPECS: Dict[str, Tuple[str, int, int]] = {
+    "interval": ("interval", 1, 1440),
+    "count": ("count", 1, 10),
+    "daily_limit": ("daily_limit", 0, 500),
+    "max_history": ("max_history", 1000, 500000),
+    "discover_max_chars": ("discover_max_chars", 5, 300),
+    "min_score": ("min_score", -1000, 100000),
+    "min_posts": ("min_posts", 0, 1000000),
+    "female_chance": ("female_chance", 0, 100),
+    "max_streak": ("gender_max_streak", 0, 100),
+    "fav_chance": ("fav_chance", 0, 100),
+    "fav_min": ("fav_min", 0, 10),
+    "fav_max": ("fav_max", 0, 10),
+    "wp_per_day": ("wp_per_day", 0, 6),
+    "wp_count": ("wp_count", 1, 5),
+    "wp_min_px": ("wp_min_px", 0, 20000),
+    "bday_count": ("bday_count", 1, 10),
+    "hoyolab_interval": ("hoyolab_interval", 5, 1440),
+}
+
+_FLOAT_OVERRIDE_SPECS: Dict[str, Tuple[str, float, float]] = {
+    "min_aspect": ("min_aspect", 0.05, 20.0),
+    "max_aspect": ("max_aspect", 0.05, 20.0),
+    "score_weight": ("score_power", 0.0, 10.0),
+    "backup_hours": ("backup_hours", 0.0, 720.0),
+}
+
+_CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "missed_slot_policy": ("missed_slot_policy", ("skip", "latest", "catchup")),
+    "send_as": ("send_as", ("photo", "document")),
+    "approval_mode": ("approval_mode", ("auto", "manual")),
+    "bot_preset": ("bot_preset", ("genshin", "series", "tags", "all", "characters")),
+    "gender": ("gender", ("random", "female", "male", "any")),
+    "wp_type": ("wp_type", ("pc", "mobile")),
+    "wp_send": ("wp_send", ("both", "document")),
+}
+
+_SET_CATEGORY_KEYS: Dict[str, List[str]] = {
+    "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
+    "focus": ["bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
+    "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
     "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px"],
     "events": ["birthdays", "bday_hour", "bday_message", "bday_count", "custom_birthdays", "hoyolab_official", "hoyolab_birthdays", "hoyolab_calendars", "hoyolab_specials", "hoyolab_wallpapers", "hoyolab_uid", "hoyolab_interval"],
