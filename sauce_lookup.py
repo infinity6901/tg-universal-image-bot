@@ -218,6 +218,8 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("sauce_bot")
+_USER_AGENT = "TelegramSauceBot/1.0"
+_ERR_PUBLIC_URL = "Only public http(s) image URLs are allowed."
 
 
 # ---------------------------------------------------------------------------
@@ -296,7 +298,7 @@ def self_update() -> str:
             raise ValueError("SELF_UPDATE_URL must be an HTTPS URL without embedded credentials")
 
         req = urllib.request.Request(
-            url, headers={"User-Agent": "TelegramSauceBot/1.0", "Cache-Control": "no-cache"}
+            url, headers={"User-Agent": _USER_AGENT, "Cache-Control": "no-cache"}
         )
         opener = urllib.request.build_opener(_HTTPSOnlyRedirect())
         with opener.open(req, timeout=30) as resp:
@@ -360,10 +362,12 @@ def restart_self(
             db.close()
         except Exception:
             pass
+    # Re-exec with the arguments this process was started with, keeping only plain option-like tokens.
+    safe_args = [a for a in sys.argv[1:] if re.fullmatch(r"[\w./:=,@+-]{1,200}", a)]
     try:
-        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:])
-    except OSError as exc:
-        log.error("Could not restart (%s); exiting so the process manager can restart.", exc)
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *safe_args])
+    except OSError:
+        log.exception("Could not restart; exiting so the process manager can restart.")
         raise SystemExit(1)
 
 
@@ -720,7 +724,7 @@ class BotDatabase:
 
 def _gist_headers() -> dict[str, str]:
     return {
-        "User-Agent": "TelegramSauceBot/1.0",
+        "User-Agent": _USER_AGENT,
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "X-GitHub-Api-Version": "2022-11-28",
@@ -878,11 +882,13 @@ def _public_connection(address, timeout=None, source_address=None):
     """Resolve once, require public IPs, and connect to exactly a checked IP."""
     host, port = address
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    ips = [info[4][0] for info in infos]
+    ips = [info[4][0] for info in infos if info[4]]
+    if not ips:
+        raise ValueError(_ERR_PUBLIC_URL)
     for ip in ips:
         parsed = ipaddress.ip_address(ip.split("%")[0])
         if not parsed.is_global or parsed.is_multicast:
-            raise ValueError("Only public http(s) image URLs are allowed.")
+            raise ValueError(_ERR_PUBLIC_URL)
     error: OSError = OSError("Host did not resolve.")
     for ip in ips:
         try:
@@ -917,20 +923,20 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urllib.parse.urlparse(newurl).scheme not in ("http", "https"):
-            raise ValueError("Only public http(s) image URLs are allowed.")
+            raise ValueError(_ERR_PUBLIC_URL)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def fetch_public_image(url: str, timeout: int = 7, max_bytes: int = MAX_INLINE_BYTES) -> bytes:
     """Download image bytes from a public http(s) URL; redirects are checked too."""
     if urllib.parse.urlparse(url).scheme not in ("http", "https"):
-        raise ValueError("Only public http(s) image URLs are allowed.")
+        raise ValueError(_ERR_PUBLIC_URL)
     # Empty ProxyHandler: a proxy would bypass the IP check.
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), _SafeHTTPHandler(), _SafeHTTPSHandler(),
         _SafeRedirectHandler()
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "TelegramSauceBot/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
     with opener.open(req, timeout=timeout) as resp:
         data = resp.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -999,7 +1005,7 @@ def search_saucenao(
         data=body,
         headers={
             "Content-Type": content_type,
-            "User-Agent": "TelegramSauceBot/1.0",
+            "User-Agent": _USER_AGENT,
         },
         timeout=timeout,
     )
@@ -1097,7 +1103,7 @@ def search_tracemoe(image_bytes: bytes, timeout: int = 35) -> dict[str, Any]:
     )
     headers = {
         "Content-Type": content_type,
-        "User-Agent": "TelegramSauceBot/1.0",
+        "User-Agent": _USER_AGENT,
     }
     if TRACE_MOE_API_KEY:
         headers["x-trace-key"] = TRACE_MOE_API_KEY

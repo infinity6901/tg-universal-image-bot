@@ -251,6 +251,18 @@ POST_FIELDS = (
 )
 GENSHIN_LOWER = {n.lower() for n in GENSHIN_NAMES}
 IMAGE_EXTS = {"jpg", "jpeg", "png", "webp"}
+# Shared literals (one definition each)
+_ACCEPT_IMAGE = "image/*,*/*"
+_ACCEPT_JSON = "application/json"
+_EP_POSTS = "posts.json"
+_EP_TAGS = "tags.json"
+_Q_NAME_COMMA = "search[name_comma]"
+_F_NAME_COUNT = "name,post_count"
+_TRY_ANOTHER = "; trying another source"
+_HISTORY_FILE = "history.json"
+_LIST_SEP_RE = r"[,;\n]+"
+_NONWORD_RE = r"[\W_]+"
+
 UA = "danbooru-tg-bot/1.0 (+personal hobby bot)"
 STOP = threading.Event()
 WAKE = threading.Event()
@@ -391,7 +403,7 @@ def parse_schedule_slots(raw: str) -> List[dict]:
     Rejects duplicate HH:MM times with a warning (R3-07)."""
     slots: List[dict] = []
     seen_times: Set[str] = set()
-    for entry in re.split(r"[,;\n]+", raw or ""):
+    for entry in re.split(_LIST_SEP_RE, raw or ""):
         entry = entry.strip()
         if not entry or "=" not in entry:
             continue
@@ -612,7 +624,7 @@ def _sync_slot_approval_state(state: State, slot_time: str, today: Optional[str]
 def parse_custom_birthdays(text: str) -> Dict[str, str]:
     """Parse 'firefly=07-02; march 7th=03-07' into {'firefly': '07-02', 'march 7th': '03-07'}."""
     out: Dict[str, str] = {}
-    for entry in re.split(r"[,;\n]+", text or ""):
+    for entry in re.split(_LIST_SEP_RE, text or ""):
         entry = entry.strip()
         if not entry or "=" not in entry:
             continue
@@ -625,7 +637,7 @@ def parse_custom_birthdays(text: str) -> Dict[str, str]:
 
 
 def _tag_to_hashtag(tag: str) -> str:
-    clean = re.sub(r"[\W_]+", "_", tag.strip().lower()).strip("_")
+    clean = re.sub(_NONWORD_RE, "_", tag.strip().lower()).strip("_")
     return f"#{clean}" if clean else ""
 
 
@@ -786,8 +798,8 @@ class Config:
         self.base_alias_text = e("CHARACTER_TAGS") or ""
         self.alias_text = self.base_alias_text
         self.only_chars = [c.strip() for c in (e("CHARACTERS") or "").split(",") if c.strip()]
-        self.series_tags = [_norm_tag(t) for t in re.split(r"[,;\n]+", e("SERIES_TAGS") or "") if t.strip()]
-        self.search_tags = [t.strip() for t in re.split(r"[,;\n]+", e("SEARCH_TAGS") or "") if t.strip()]
+        self.series_tags = [_norm_tag(t) for t in re.split(_LIST_SEP_RE, e("SERIES_TAGS") or "") if t.strip()]
+        self.search_tags = [t.strip() for t in re.split(_LIST_SEP_RE, e("SEARCH_TAGS") or "") if t.strip()]
         raw_preset = (e("BOT_PRESET") or "auto").strip().lower()
         if raw_preset not in ("auto", "genshin", "series", "tags", "all", "characters"):
             raw_preset = "auto"
@@ -856,7 +868,7 @@ class Config:
         self.index_posts = (e("INDEX_POSTS") or "0").strip().lower() in ("1", "true", "yes", "on")
         self.index_ids = [int(x) for x in re.findall(r"\d+", e("INDEX_MESSAGE_IDS") or "")]
         self.index_pin = (e("INDEX_PIN") or "0").strip().lower() in ("1", "true", "yes", "on")
-        self.mascots = [_norm_tag(t.strip().lstrip("#")) for t in re.split(r"[,;\n]+", e("MASCOT_TAGS") or "")
+        self.mascots = [_norm_tag(t.strip().lstrip("#")) for t in re.split(_LIST_SEP_RE, e("MASCOT_TAGS") or "")
                         if t.strip().lstrip("#")]
         self.strict_char = (e("STRICT_CHARACTER") or "").strip().lower() in ("1", "true", "yes", "on")
         self.gender_overrides = parse_gender_overrides(e("GENDER_OVERRIDES") or "")
@@ -1016,17 +1028,17 @@ def _is_permanent_media_error(exc: TelegramError) -> bool:
 def _source_download_headers(cfg: Config, url: str) -> Dict[str, str]:
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     if "yande.re" in host:
-        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.yandere_url + "/"}
+        return {"User-Agent": UA, "Accept": _ACCEPT_IMAGE, "Referer": cfg.yandere_url + "/"}
     if "konachan" in host:
-        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.konachan_url + "/"}
+        return {"User-Agent": UA, "Accept": _ACCEPT_IMAGE, "Referer": cfg.konachan_url + "/"}
     if "gelbooru" in host:
-        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.gelbooru_url + "/"}
+        return {"User-Agent": UA, "Accept": _ACCEPT_IMAGE, "Referer": cfg.gelbooru_url + "/"}
     if "wallhaven" in host:
-        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.wallhaven_url + "/"}
-    return _danbooru_headers(cfg, "image/*,*/*")
+        return {"User-Agent": UA, "Accept": _ACCEPT_IMAGE, "Referer": cfg.wallhaven_url + "/"}
+    return _danbooru_headers(cfg, _ACCEPT_IMAGE)
 
 
-def _danbooru_headers(cfg: Config, accept: str = "application/json") -> Dict[str, str]:
+def _danbooru_headers(cfg: Config, accept: str = _ACCEPT_JSON) -> Dict[str, str]:
     h = {"User-Agent": UA, "Accept": accept, "Referer": cfg.danbooru + "/"}
     if cfg.login and cfg.api_key:
         h["Authorization"] = "Basic " + base64.b64encode(f"{cfg.login}:{cfg.api_key}".encode()).decode()
@@ -2313,7 +2325,7 @@ def discover_series_characters(cfg: Config) -> Dict[str, List[str]]:
     for series in cfg.series_tags:
         try:
             for page in (1, 2, 3):
-                rows = dan_get_json(cfg, "posts.json", {
+                rows = dan_get_json(cfg, _EP_POSTS, {
                     "tags": f"{series} order:favcount",
                     "limit": "100",
                     "page": str(page),
@@ -2414,7 +2426,7 @@ def _fallback_groups() -> Dict[str, dict]:
 def parse_gender_overrides(text: str) -> Dict[str, str]:
     """'kachina=female, xiao=male' -> {'kachina': 'female', 'xiao': 'male'} (other values ignored)."""
     out: Dict[str, str] = {}
-    for entry in re.split(r"[,;\n]+", text or ""):
+    for entry in re.split(_LIST_SEP_RE, text or ""):
         name, _, val = entry.partition("=")
         name, val = name.strip().lower(), val.strip().lower()
         if name and val in ("male", "female"):
@@ -2453,7 +2465,7 @@ def apply_gender_overrides(cfg: Config, chars: Dict[str, dict]) -> Dict[str, dic
 def parse_favorites(text: str) -> Dict[str, float]:
     """'furina=3, xiao, hu tao=2' -> {'furina': 3.0, 'xiao': 1.0, 'hu tao': 2.0} (weight default 1)."""
     out: Dict[str, float] = {}
-    for entry in re.split(r"[,;\n]+", text or ""):
+    for entry in re.split(_LIST_SEP_RE, text or ""):
         name, sep, w = entry.partition("=")
         name = name.strip().lower()
         if not name:
@@ -2535,8 +2547,8 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
     try:
         for i in range(0, len(all_tags), 60):
             chunk = all_tags[i:i + 60]
-            rows = dan_get_json(cfg, "tags.json", {
-                "search[name_comma]": ",".join(chunk), "limit": "100", "only": "name,post_count",
+            rows = dan_get_json(cfg, _EP_TAGS, {
+                _Q_NAME_COMMA: ",".join(chunk), "limit": "100", "only": _F_NAME_COUNT,
             })
             counts.update({r["name"]: int(r.get("post_count") or 0)
                            for r in rows if isinstance(r, dict) and "name" in r})
@@ -2918,7 +2930,7 @@ def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str =
         elif cfg.konachan_password_hash:
             params["password_hash"] = cfg.konachan_password_hash
     url = f"{base}/post.json?{urllib.parse.urlencode(params)}"
-    rows = _http_get_json(url, {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
+    rows = _http_get_json(url, {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": base + "/"})
     if not isinstance(rows, list):
         return []
     r_norm = {"s": "g", "q": "q", "e": "e"}
@@ -2970,7 +2982,7 @@ def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[
         params["user_id"] = cfg.gelbooru_user_id
         params["api_key"] = cfg.gelbooru_api_key
     url = f"{base}/index.php?{urllib.parse.urlencode(params)}"
-    data = _http_get_json(url, {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
+    data = _http_get_json(url, {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": base + "/"})
     rows = data.get("post", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
     if not isinstance(rows, list):
         return []
@@ -3031,7 +3043,7 @@ def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> Li
         params["ratios"] = "16x9,16x10,21x9"
     elif wp_kind == "mobile":
         params["ratios"] = "9x16,9x18,10x16"
-    headers = {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"}
+    headers = {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": base + "/"}
     if cfg.wallhaven_api_key:
         headers["X-API-Key"] = cfg.wallhaven_api_key
     url = f"{base}/api/v1/search?{urllib.parse.urlencode(params)}"
@@ -3111,7 +3123,7 @@ def fetch_random_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[dic
             params["random"] = "true"
         else:
             params["page"] = str(random.randint(1, 5))
-        rows = dan_get_json(cfg, "posts.json", params)
+        rows = dan_get_json(cfg, _EP_POSTS, params)
         out = [r for r in rows if isinstance(r, dict)]
         if not use_random and len(out) > 1:
             random.shuffle(out)
@@ -3348,7 +3360,7 @@ def reattribute_mascot(cfg: Config, item: "Picked") -> None:
 
 
 def hashtag(char_tag: str) -> str:
-    return "#" + re.sub(r"[\W_]+", "", pretty_name(char_tag))
+    return "#" + re.sub(_NONWORD_RE, "", pretty_name(char_tag))
 
 
 def _char_hashtags(char_tag: str) -> List[str]:
@@ -3361,7 +3373,7 @@ def _char_hashtags(char_tag: str) -> List[str]:
 def series_hashtag(char_tag: str) -> str:
     """'reze_(chainsaw_man)' -> '#chainsaw_man'; tags without a '(series)' suffix give ''."""
     m = re.search(r"_\(([^()]+)\)$", char_tag)
-    name = re.sub(r"[\W_]+", "_", m.group(1)).strip("_").lower() if m else ""
+    name = re.sub(_NONWORD_RE, "_", m.group(1)).strip("_").lower() if m else ""
     return "#" + name if name else ""
 
 
@@ -3372,7 +3384,7 @@ def item_series_hashtag(it: "Picked", cfg: Optional[Config] = None) -> str:
         return tag
     copyrights = str(it.post.get("tag_string_copyright") or "").split()
     if copyrights:
-        return "#" + re.sub(r"[\W_]+", "_", copyrights[0]).strip("_").lower()
+        return "#" + re.sub(_NONWORD_RE, "_", copyrights[0]).strip("_").lower()
     if cfg is not None and cfg.bot_preset == "genshin" and it.char_tag.lower() in GENSHIN_LOWER:
         return "#genshin_impact"
     return ""
@@ -3410,7 +3422,7 @@ def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: s
     seen: Set[str] = set()
     out = []
     for t in parts:
-        key = re.sub(r"[\W_]+", "", t.lower()) or t.lower()      # #ChainsawMan == #chainsaw_man
+        key = re.sub(_NONWORD_RE, "", t.lower()) or t.lower()      # #ChainsawMan == #chainsaw_man
         if t and key not in seen:
             seen.add(key)
             out.append(html.escape(t))
@@ -3552,7 +3564,7 @@ def _pick_from_active_sources(
         )
         if item:
             return item
-        suffix = "; trying another source" if index + 1 < len(order) else ""
+        suffix = _TRY_ANOTHER if index + 1 < len(order) else ""
         log(f"[INFO] source {source} had no acceptable post for '{source_query}'{suffix}")
         if index + 1 < len(order):
             time.sleep(0.5)
@@ -3661,7 +3673,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                         break
                     if len(picked) == before:
                         log(f"[INFO] source {source} had no acceptable post for '{qtag}'"
-                            + ("; trying another source" if source_index + 1 < len(source_order) else ""))
+                            + (_TRY_ANOTHER if source_index + 1 < len(source_order) else ""))
                     if source_index + 1 < len(source_order):
                         time.sleep(0.5)
                 time.sleep(1)
@@ -3842,7 +3854,7 @@ def wallpaper_variant(cfg: Config, post: dict, kind: str) -> Optional[Tuple[str,
 def wallpaper_filename(it: Picked, kind: str, idx: int, total: int, ext: str) -> str:
     """'03_HuTao_pc_7109598.png'. The preview photo and its original file share the same stem, and the
     number follows the order of the previews (it is left out for a single wallpaper)."""
-    name = re.sub(r"[\W_]+", "", pretty_name(it.char_tag)) or "wallpaper"
+    name = re.sub(_NONWORD_RE, "", pretty_name(it.char_tag)) or "wallpaper"
     stem = f"{name}_{kind}_{post_file_stem(it.post)}"
     return (f"{idx:02d}_{stem}" if total > 1 else stem) + "." + ext
 
@@ -4029,7 +4041,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                 if found:
                     break
                 log(f"[INFO] wallpaper source {wp_source} had no acceptable post for '{tag}'"
-                    + ("; trying another source" if source_index + 1 < len(ordered_sources) else ""))
+                    + (_TRY_ANOTHER if source_index + 1 < len(ordered_sources) else ""))
                 if source_index + 1 < len(ordered_sources):
                     time.sleep(0.5)
             time.sleep(1)
@@ -4153,7 +4165,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                         break
                     if len(picked) == before:
                         log(f"[INFO] source {source} had no acceptable post for '{source_tag}'"
-                            + ("; trying another source" if source_index + 1 < len(source_order) else ""))
+                            + (_TRY_ANOTHER if source_index + 1 < len(source_order) else ""))
                     if source_index + 1 < len(source_order):
                         time.sleep(0.5)
                 time.sleep(1)
@@ -4611,7 +4623,7 @@ def run_hoyolab_official(cfg: Config, state: State, dry_run: bool = False) -> in
                         log(f"[DRY-RUN] HoYoLAB birthday: {title_val} (post {pid}, {len(quote)} chars quote)")
                         posted += 1
                         continue
-                    safe_name = re.sub(r"[\W_]+", "", title_val) or "birthday"
+                    safe_name = re.sub(_NONWORD_RE, "", title_val) or "birthday"
                     flags, _ = _send_files(cfg, "photo", [(dest, f"{safe_name}_birthday.{ext}")], caption)
                     if flags and all(flags):
                         posted += 1
@@ -4698,7 +4710,7 @@ def run_check(cfg: Config) -> int:
         ok = False
     try:
         probe_tag = (cfg.search_tags[0] if cfg.search_tags else (cfg.series_tags[0] if cfg.series_tags else "1girl"))
-        rows = dan_get_json(cfg, "posts.json", {"tags": probe_tag, "limit": "1", "only": "id"})
+        rows = dan_get_json(cfg, _EP_POSTS, {"tags": probe_tag, "limit": "1", "only": "id"})
         log(f"[OK] Danbooru reachable ({len(rows)} test post)")
     except Exception as exc:
         log(f"[FAIL] Danbooru: {exc}")
@@ -4821,7 +4833,7 @@ def restart_self() -> None:
 # Backup & Restore (Private GitHub Gist auto-sync + Telegram .zip /backup & /restore)
 # --------------------------------------------------------------------------------------
 
-BACKUP_DATA_FILES = ("history.json", "state.json", "characters.json")
+BACKUP_DATA_FILES = (_HISTORY_FILE, "state.json", "characters.json")
 MAX_GIST_RESPONSE_BYTES = 25 * 1024 * 1024
 
 
@@ -4850,7 +4862,7 @@ def _gist_headers(cfg: Config) -> Dict[str, str]:
         "Accept": "application/vnd.github+json",
         "Authorization": f"Bearer {cfg.github_token}",
         "X-GitHub-Api-Version": "2022-11-28",
-        "Content-Type": "application/json",
+        "Content-Type": _ACCEPT_JSON,
     }
 
 
@@ -4937,7 +4949,7 @@ def maybe_auto_restore_gist(cfg: Config) -> None:
     """On a fresh/wiped container (no history.json yet), auto-restore from Gist before loading state."""
     if not (cfg.backup_gist_id and cfg.github_token):
         return
-    if (cfg.data_dir / "history.json").is_file():
+    if (cfg.data_dir / _HISTORY_FILE).is_file():
         return
     try:
         restored = restore_from_gist(cfg)
@@ -5356,13 +5368,13 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
             if isinstance(raw_st, list):
                 cfg.series_tags = [_norm_tag(str(t)) for t in raw_st if str(t).strip()]
             else:
-                cfg.series_tags = [_norm_tag(t) for t in re.split(r"[,;\n]+", str(raw_st or "")) if t.strip()]
+                cfg.series_tags = [_norm_tag(t) for t in re.split(_LIST_SEP_RE, str(raw_st or "")) if t.strip()]
         if "search_tags" in ov:
             raw_qt = ov["search_tags"]
             if isinstance(raw_qt, list):
                 cfg.search_tags = [str(t).strip() for t in raw_qt if str(t).strip()]
             else:
-                cfg.search_tags = [t.strip() for t in re.split(r"[,;\n]+", str(raw_qt or "")) if t.strip()]
+                cfg.search_tags = [t.strip() for t in re.split(_LIST_SEP_RE, str(raw_qt or "")) if t.strip()]
         if "default_hashtags" in ov:
             raw_dh = str(ov["default_hashtags"] or "").strip()
             cfg.default_hashtags = "" if raw_dh.lower() == "none" else (
@@ -5383,7 +5395,7 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
             cfg.wp_sources = [] if ws_txt.strip().lower() in ("", "none", "auto", "clear") else parse_sources_list(ws_txt)
         if "mascots" in ov:
             raw_ms = ov["mascots"]
-            parts = raw_ms if isinstance(raw_ms, list) else re.split(r"[,;\n]+", str(raw_ms or ""))
+            parts = raw_ms if isinstance(raw_ms, list) else re.split(_LIST_SEP_RE, str(raw_ms or ""))
             cfg.mascots = [_norm_tag(str(t).strip().lstrip("#")) for t in parts
                            if str(t).strip().lstrip("#") and str(t).strip().lower() != "none"]
         if "character_tags" in ov:
@@ -5590,7 +5602,7 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
             ov[k] = []
             display_val = "(none)"
         else:
-            items = [_norm_tag(t) for t in re.split(r"[,;\n]+", raw_v) if t.strip()] if k == "series_tags" else [t.strip() for t in re.split(r"[,;\n]+", raw_v) if t.strip()]
+            items = [_norm_tag(t) for t in re.split(_LIST_SEP_RE, raw_v) if t.strip()] if k == "series_tags" else [t.strip() for t in re.split(_LIST_SEP_RE, raw_v) if t.strip()]
             ov[k] = items
             display_val = ", ".join(items)
         if k == "series_tags":
@@ -6204,8 +6216,8 @@ def _search_danbooru_tags(cfg: Config, query: str, category: str = "", limit: in
             if isinstance(r, dict) and r.get("consequent_name")
         ]
         if consequents:
-            t_rows = dan_get_json(cfg, "tags.json", {
-                "search[name_comma]": ",".join(consequents),
+            t_rows = dan_get_json(cfg, _EP_TAGS, {
+                _Q_NAME_COMMA: ",".join(consequents),
                 "limit": "10",
                 "only": "name,category,post_count",
             })
@@ -6227,7 +6239,7 @@ def _search_danbooru_tags(cfg: Config, query: str, category: str = "", limit: in
     }
     if cat_id:
         params["search[category]"] = cat_id
-    rows = dan_get_json(cfg, "tags.json", params)
+    rows = dan_get_json(cfg, _EP_TAGS, params)
     for r in (rows if isinstance(rows, list) else []):
         if not isinstance(r, dict) or not r.get("name"):
             continue
@@ -6263,7 +6275,7 @@ def _search_source_tags(cfg: Config, source: str, query: str, category: str = ""
             elif cfg.konachan_password_hash:
                 params["password_hash"] = cfg.konachan_password_hash
         rows = _http_get_json(f"{base}/tag.json?{urllib.parse.urlencode(params)}",
-                              {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
+                              {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": base + "/"})
         out = []
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict) or not row.get("name"):
@@ -6285,7 +6297,7 @@ def _search_source_tags(cfg: Config, source: str, query: str, category: str = ""
             params["user_id"] = cfg.gelbooru_user_id
             params["api_key"] = cfg.gelbooru_api_key
         data = _http_get_json(f"{cfg.gelbooru_url}/index.php?{urllib.parse.urlencode(params)}",
-                              {"User-Agent": UA, "Accept": "application/json", "Referer": cfg.gelbooru_url + "/"})
+                              {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": cfg.gelbooru_url + "/"})
         rows = data.get("tag", []) if isinstance(data, dict) else data
         if isinstance(rows, dict):
             rows = [rows]
@@ -6303,7 +6315,7 @@ def _search_source_tags(cfg: Config, source: str, query: str, category: str = ""
     # Wallhaven exposes fuzzy tag/keyword search and tag details, but no tag-list endpoint.
     # Inspect only a few matching wallpapers to keep this lookup within its API rate limit.
     params = {"q": query, "sorting": "relevance", "purity": "100", "page": "1"}
-    headers = {"User-Agent": UA, "Accept": "application/json", "Referer": cfg.wallhaven_url + "/"}
+    headers = {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": cfg.wallhaven_url + "/"}
     if cfg.wallhaven_api_key:
         headers["X-API-Key"] = cfg.wallhaven_api_key
     data = _http_get_json(f"{cfg.wallhaven_url}/api/v1/search?{urllib.parse.urlencode(params)}", headers)
@@ -6330,7 +6342,7 @@ def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
         "tag": "tags", "tags": "tags",
         "char": "char", "character": "char",
     }
-    for raw_entry in re.split(r"[,;\n]+", rest or ""):
+    for raw_entry in re.split(_LIST_SEP_RE, rest or ""):
         entry = raw_entry.strip()
         if not entry:
             continue
@@ -6351,6 +6363,7 @@ def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
             return [], f"Missing tag name in <code>{html.escape(entry)}</code>"
 
         weight = 1.0
+        weight_given = False
         # Support trailing numeric weight (e.g. 'honkai:_star_rail 2') OR '=weight' (e.g. 'honkai:_star_rail=2')
         if len(val_toks) >= 2:
             try:
@@ -6358,11 +6371,12 @@ def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
                 if w_cand <= 0:
                     return [], f"Weight must be &gt; 0 in <code>{html.escape(entry)}</code>"
                 weight = w_cand
+                weight_given = True
                 val_toks = val_toks[:-1]
             except ValueError:
                 pass
         val_raw = " ".join(val_toks).strip()
-        if "=" in val_raw and weight == 1.0:
+        if "=" in val_raw and not weight_given:
             left, _, right = val_raw.rpartition("=")
             try:
                 w_cand = float(right.strip())
@@ -7490,10 +7504,10 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             else:
                                 stags = [_norm_tag(t) for t in re.split(r"[,;]+", rest) if t.strip()]
                                 try:
-                                    rows = dan_get_json(cfg, "tags.json", {
-                                        "search[name_comma]": ",".join(stags),
+                                    rows = dan_get_json(cfg, _EP_TAGS, {
+                                        _Q_NAME_COMMA: ",".join(stags),
                                         "limit": "20",
-                                        "only": "name,post_count",
+                                        "only": _F_NAME_COUNT,
                                     })
                                     counts = {str(r["name"]): int(r.get("post_count") or 0) for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and r.get("name")}
                                     missing = [t for t in stags if counts.get(t, 0) <= 0]
@@ -7544,10 +7558,10 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                 missing: List[str] = []
                                 if check_tags:
                                     try:
-                                        rows = dan_get_json(cfg, "tags.json", {
-                                            "search[name_comma]": ",".join(check_tags),
+                                        rows = dan_get_json(cfg, _EP_TAGS, {
+                                            _Q_NAME_COMMA: ",".join(check_tags),
                                             "limit": "40",
-                                            "only": "name,post_count",
+                                            "only": _F_NAME_COUNT,
                                         })
                                         counts = {
                                             str(r["name"]): int(r.get("post_count") or 0)
@@ -8023,10 +8037,10 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             _send_admin_msg(cfg, chat_id, "Usage: <code>/char add reze=reze_(chainsaw_man)</code> or <code>/char add reze reze_(chainsaw_man)</code>")
                         else:
                             try:
-                                rows = dan_get_json(cfg, "tags.json", {
-                                    "search[name_comma]": ",".join(tags),
+                                rows = dan_get_json(cfg, _EP_TAGS, {
+                                    _Q_NAME_COMMA: ",".join(tags),
                                     "limit": "20",
-                                    "only": "name,post_count",
+                                    "only": _F_NAME_COUNT,
                                 })
                                 counts = {r["name"]: int(r.get("post_count") or 0) for r in rows if isinstance(r, dict) and "name" in r}
                                 valid = [t for t in tags if counts.get(t, 0) > 0]
@@ -9012,7 +9026,7 @@ def main() -> int:
         cfg.check_telegram()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     maybe_auto_restore_gist(cfg)
-    hist = History(cfg.data_dir / "history.json", max_entries=cfg.max_history)
+    hist = History(cfg.data_dir / _HISTORY_FILE, max_entries=cfg.max_history)
     state = State(cfg.data_dir / "state.json")
     migrate_state(state)
     JobManager(state).recover_stale_jobs()
