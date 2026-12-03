@@ -3098,6 +3098,20 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         copyrights = set(str(post.get("tag_string_copyright") or "").lower().split())
         if not copyrights & set(cfg.series_tags):
             return False                                  # a character from another franchise
+    is_wallhaven = str(post.get("_source") or "") == "wallhaven"
+    if batch_gender in ("female", "male") and not is_wallhaven:
+        female_tags = {"1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
+        male_tags = {"1boy", "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple_boys"}
+        if batch_gender == "female":
+            if tags & male_tags:
+                return False    # never mix male characters into a female album
+            if own_tags is None and not (tags & female_tags):
+                return False    # tag/mixed mode must be explicitly female
+        elif batch_gender == "male":
+            if tags & female_tags:
+                return False    # never mix female characters into a male album
+            if own_tags is None and not (tags & male_tags):
+                return False    # tag/mixed mode must be explicitly male
     if cfg.mascots and own_tags and all(is_mascot_tag(cfg, t) for t in own_tags):
         post_chars = set(str(post.get("tag_string_character") or "").lower().split())
         non_mascots = {c for c in post_chars if not is_mascot_tag(cfg, c)}
@@ -3135,6 +3149,56 @@ class Picked:
     @property
     def md5(self) -> str:
         return str(self.post.get("md5") or "")
+
+
+def _pick_tag_batch_gender(cfg: Config, pfilters: dict, state: Optional[State] = None) -> str:
+    """Pick a consistent female/male gender for a whole tag or mixed batch (respecting GENDER & streak cap)."""
+    excl = pfilters.get("exclude") or set()
+    required = pfilters.get("require") or set()
+    female_tags = {"1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
+    male_tags = {"1boy", "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple_boys"}
+    wants_female = bool(required & female_tags)
+    wants_male = bool(required & male_tags)
+    if cfg.gender in ("female", "male"):
+        return cfg.gender
+    if cfg.gender == "any":
+        return "any"
+    # Explicit profile requirements must not conflict with a random batch choice.
+    if wants_female and not wants_male:
+        return "female"
+    if wants_male and not wants_female:
+        return "male"
+    if (wants_female and wants_male) or {"1girl", "1boy"} <= excl:
+        return "any"
+    last_g, streak = "", 0
+    if state is not None:
+        rec = state.get("gender_streak")
+        if isinstance(rec, dict):
+            last_g = str(rec.get("gender") or "")
+            streak = int(rec.get("count") or 0)
+    if cfg.gender_max_streak > 0 and last_g in ("female", "male") and streak >= cfg.gender_max_streak:
+        chosen = "male" if last_g == "female" else "female"
+    else:
+        chosen = "female" if random.uniform(0, 100) < cfg.female_chance else "male"
+    if state is not None:
+        new_streak = (streak + 1) if chosen == last_g else 1
+        state.set("gender_streak", {"gender": chosen, "count": new_streak})
+    return chosen
+
+
+def _apply_post_character_label(cfg: Config, item: "Picked", fallback_tag: str) -> None:
+    """Label a tag/series-picked post with its actual character tag (or fallback tag), never #Default."""
+    post_chars = str(item.post.get("tag_string_character") or "").split()
+    if post_chars:
+        non_mascots = [c for c in post_chars if not is_mascot_tag(cfg, c)]
+        chosen_c = non_mascots[0] if non_mascots else post_chars[0]
+        item.tag = chosen_c
+        item.char_tag = pretty_name(chosen_c)
+    else:
+        fb = (fallback_tag or "").strip()
+        if fb:
+            item.tag = fb
+            item.char_tag = pretty_name(fb)
 
 
 def reattribute_mascot(cfg: Config, item: "Picked") -> None:
@@ -3353,7 +3417,9 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
             items_mix = list(cfg.focus_items)
             weights_mix = [max(0.01, float(it.get("weight", 1.0))) for it in items_mix]
             mix_desc = ", ".join(f"{it['kind']}:{it['value']}({it['weight']:g})" for it in items_mix)
-            log(f"[INFO] this batch: weighted focus mix [{mix_desc}] | profile={prof_name}")
+            gender = _pick_tag_batch_gender(cfg, pfilters, state)
+            g_narrow = "1girl" if gender == "female" else ("1boy" if gender == "male" else "")
+            log(f"[INFO] this batch: {gender} weighted focus mix [{mix_desc}] | profile={prof_name}")
             for _ in range(max(6, cfg.count * 3)):
                 if len(picked) >= cfg.count or STOP.is_set():
                     break
@@ -3361,30 +3427,28 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 qtag = str(chosen_it["value"])
                 ikind = str(chosen_it["kind"])
                 try:
-                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag)
+                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag, narrow=g_narrow)
                 except Exception as exc:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
                     continue
-                lbl = pretty_name(qtag) if ikind in ("char", "series") else prof_name.title()
                 ctag = qtag.split()[0]
+                lbl = pretty_name(ctag)
                 item = _pick_from(
                     cfg, hist, claimed, posts, tmp_root, lbl, ctag,
                     pfilters=pfilters, recent_artists=recent_artists, state=state,
+                    batch_gender=gender,
                 )
                 if item:
-                    if ikind == "series":
-                        post_chars = str(item.post.get("tag_string_character") or "").split()
-                        if post_chars:
-                            non_mascots = [c for c in post_chars if not is_mascot_tag(cfg, c)]
-                            chosen_c = non_mascots[0] if non_mascots else post_chars[0]
-                            item.tag = chosen_c
-                            item.char_tag = pretty_name(chosen_c)
+                    if ikind in ("series", "tags"):
+                        _apply_post_character_label(cfg, item, ctag)
                     reattribute_mascot(cfg, item)
                     recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
                     picked.append(item)
                 time.sleep(1)
         elif eff_mode == "tags":
+            gender = _pick_tag_batch_gender(cfg, pfilters, state)
+            g_narrow = "1girl" if gender == "female" else ("1boy" if gender == "male" else "")
             if prof.get("search_tags"):
                 base_st = list(prof.get("search_tags"))
                 if prof_name == "landscapes" and cfg.series_tags:
@@ -3396,25 +3460,30 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
             elif cfg.series_tags:
                 search_tags = list(cfg.series_tags)
             else:
-                search_tags = ["1girl"] if cfg.gender == "female" else (["1boy"] if cfg.gender == "male" else ["solo"])
-            log(f"[INFO] this batch: profile '{prof_name}' ({len(search_tags)} tag query)")
+                search_tags = ["1girl"] if gender == "female" else (["1boy"] if gender == "male" else ["solo"])
+            log(f"[INFO] this batch: {gender} profile '{prof_name}' ({len(search_tags)} tag query)")
             for _ in range(max(4, cfg.count * 2)):
                 if len(picked) >= cfg.count or STOP.is_set():
                     break
                 qtag = random.choice(search_tags)
                 try:
-                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag)
+                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag, narrow=g_narrow)
                 except Exception as exc:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
                     continue
+                ctag = qtag.split()[0]
+                lbl = pretty_name(ctag)
                 while len(picked) < cfg.count:
                     item = _pick_from(
-                        cfg, hist, claimed, posts, tmp_root, prof_name.title(),
-                        qtag.split()[0], pfilters=pfilters, recent_artists=recent_artists, state=state,
+                        cfg, hist, claimed, posts, tmp_root, lbl,
+                        ctag, pfilters=pfilters, recent_artists=recent_artists, state=state,
+                        batch_gender=gender,
                     )
                     if not item:
                         break
+                    _apply_post_character_label(cfg, item, ctag)
+                    reattribute_mascot(cfg, item)
                     recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
                     picked.append(item)
                 time.sleep(1)
