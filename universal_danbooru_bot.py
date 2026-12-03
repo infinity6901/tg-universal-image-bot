@@ -2189,7 +2189,7 @@ class DeliveryEngine:
             return {"ok": True, "retryable": False, "stages": ["document"], "error": ""}
         except TelegramError as exc:
             if exc.ambiguous:
-                log(f"[WARN] post {picked.pid} write outcome ambiguous ({exc.desc}); marking uncertain_delivery to prevent duplicate")
+                log(f"[WARN] post {shown_post_id(picked.post)} write outcome ambiguous ({exc.desc}); marking uncertain_delivery to prevent duplicate")
                 self.queue.mark_uncertain(item["id"], exc.desc)
                 return {"ok": False, "retryable": False, "uncertain": True, "stages": [], "error": exc.desc}
             perm = _is_permanent_media_error(exc) or exc.code == 403
@@ -2223,7 +2223,7 @@ class DeliveryEngine:
                     entry["caption"] = make_caption(self.cfg, items, headline=headline)
                     entry["parse_mode"] = "HTML"
                 media.append(entry)
-                files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
+                files.append((f"f{i}", f"{post_file_stem(it.post)}.{it.ext}", it.path))
             try:
                 tg_call(self.cfg, "sendMediaGroup", {"chat_id": self.cfg.chat_id, "media": json.dumps(media)}, files)
                 self.hist.add_many([(it.pid, it.md5) for it in items])
@@ -2815,6 +2815,13 @@ def shown_post_id(post: dict) -> str:
     return str(post.get("_raw_id") or post.get("id") or "")
 
 
+def post_file_stem(post: dict) -> str:
+    """File-name friendly ID: the booru's own ID, prefixed with the source for non-Danbooru posts."""
+    src = str(post.get("_source") or "danbooru")
+    raw = shown_post_id(post)
+    return raw if src == "danbooru" else f"{src}_{raw}"
+
+
 def _alnum(tag: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", tag.lower())
 
@@ -3192,8 +3199,13 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
     tags = set(str(post.get("tag_string") or "").lower().split())
     if str(post.get("_source") or "danbooru") != "wallhaven":
         need_series = list(required_series or []) or (list(cfg.series_tags) if series_check and series_enforced(cfg) else [])
-        if need_series and not copyright_matches(str(post.get("tag_string_copyright") or "").lower().split(), need_series):
+        post_cps = str(post.get("tag_string_copyright") or "").lower().split()
+        if need_series and not copyright_matches(post_cps, need_series):
             return False                                  # a character from another franchise
+        if required_series and any(
+            not copyright_matches([c], list(required_series) + ["original"]) for c in post_cps
+        ):
+            return False                                  # crossover / collage with other franchises
     is_wallhaven = str(post.get("_source") or "") == "wallhaven"
     if batch_gender in ("female", "male") and not is_wallhaven:
         female_tags = {"1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
@@ -3373,8 +3385,9 @@ def make_caption(cfg: Config, items: List[Picked], prefix: str = "", headline: s
     seen: Set[str] = set()
     out = []
     for t in parts:
-        if t and t.lower() not in seen:
-            seen.add(t.lower())
+        key = re.sub(r"[\W_]+", "", t.lower()) or t.lower()      # #ChainsawMan == #chainsaw_man
+        if t and key not in seen:
+            seen.add(key)
             out.append(html.escape(t))
     text = " ".join(out)
     if headline:
@@ -3407,7 +3420,7 @@ def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = ""
                     entry["caption"] = make_caption(cfg, chunk, prefix, headline)   # album only if exactly one item has one
                     entry["parse_mode"] = "HTML"
                 media.append(entry)
-                files.append((f"f{i}", f"{it.pid}.{it.ext}", it.path))
+                files.append((f"f{i}", f"{post_file_stem(it.post)}.{it.ext}", it.path))
             try:
                 tg_call(cfg, "sendMediaGroup", {"chat_id": cfg.chat_id, "media": json.dumps(media)}, files)
                 hist.add_many([(it.pid, it.md5) for it in chunk])
@@ -3422,7 +3435,7 @@ def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = ""
             try:
                 tg_call(cfg, "send" + kind.capitalize(), {
                     "chat_id": cfg.chat_id, "caption": make_caption(cfg, [it], prefix, headline), "parse_mode": "HTML",
-                }, [(kind, f"{it.pid}.{it.ext}", it.path)])
+                }, [(kind, f"{post_file_stem(it.post)}.{it.ext}", it.path)])
                 hist.add(it.pid, it.md5)
                 sent += 1
             except TelegramError as exc:
@@ -3805,7 +3818,7 @@ def wallpaper_filename(it: Picked, kind: str, idx: int, total: int, ext: str) ->
     """'03_HuTao_pc_7109598.png'. The preview photo and its original file share the same stem, and the
     number follows the order of the previews (it is left out for a single wallpaper)."""
     name = re.sub(r"[\W_]+", "", pretty_name(it.char_tag)) or "wallpaper"
-    stem = f"{name}_{kind}_{it.pid}"
+    stem = f"{name}_{kind}_{post_file_stem(it.post)}"
     return (f"{idx:02d}_{stem}" if total > 1 else stem) + "." + ext
 
 
@@ -3929,7 +3942,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                     break
                 if engine.deliver_wallpaper_item(q_item, tmp_root):
                     resumed_sent += 1
-                    log(f"[WALLPAPER] resumed queued post {q_item['post_id']} cleanly")
+                    log(f"[WALLPAPER] resumed queued post {shown_post_id(q_item.get('post') or {'id': q_item.get('post_id')})} cleanly")
             if resumed_sent >= target_count:
                 return resumed_sent
             target_count -= resumed_sent
@@ -6708,7 +6721,7 @@ def _send_approval_previews(cfg: Config, state: State, picked: List[Picked], slo
                 res = tg_call(cfg, "sendPhoto", {
                     "chat_id": str(uid), "caption": cap, "parse_mode": "HTML",
                     "reply_markup": json.dumps(kb),
-                }, [("photo", f"{it.pid}.{it.ext}", it.path)])
+                }, [("photo", f"{post_file_stem(it.post)}.{it.ext}", it.path)])
                 delivered_mid = int((res or {}).get("message_id") or 0) if isinstance(res, dict) else 1
                 sent += 1
                 break
@@ -7688,7 +7701,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             post_d = rec.get("post") if isinstance(rec.get("post"), dict) else {}
                             raw_pid = post_d.get("id")
                             try:
-                                pid_txt = str(int(raw_pid)) if raw_pid is not None and not isinstance(raw_pid, bool) else "?"
+                                int(raw_pid) if raw_pid is not None and not isinstance(raw_pid, bool) else None
+                                pid_txt = shown_post_id(post_d) if raw_pid is not None and not isinstance(raw_pid, bool) else "?"
                             except (TypeError, ValueError):
                                 pid_txt = "?"
                             lbl = str(rec.get("label") or "")
@@ -8507,8 +8521,8 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                                     series_check=use_series_check, batch_gender=batch_gender,
                                 ) and choose_variant(cfg, p, pfilters=seg_pfilters)
                             )
-                            if ok_posts:
-                                break                          # like a real run: stop at the first source that has something
+                            if len(ok_posts) >= want:
+                                break                          # like a real run: fall back to the next source until enough
                         lines_d = [
                             f"• <code>{html.escape(shown_post_id(p))}</code> [{html.escape(str(p.get('_source') or 'danbooru'))}] · rating <b>{p.get('rating')}</b> · score <b>{p.get('score')}</b> · {p.get('image_width')}×{p.get('image_height')}"
                             for p in ok_posts[:want]
@@ -8797,7 +8811,7 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
                             )
                     n_chat = str(q_item.get("notify_chat_id") or "")
                     if n_chat:
-                        _send_admin_msg(cfg, n_chat, f"✅ Published approved post <code>{q_item.get('post_id')}</code>." if ok else f"⚠️ Failed to publish post <code>{q_item.get('post_id')}</code> (queued for retry).")
+                        _send_admin_msg(cfg, n_chat, f"✅ Published approved post <code>{html.escape(shown_post_id(q_item.get('post') or {'id': q_item.get('post_id')}))}</code>." if ok else f"⚠️ Failed to publish post <code>{html.escape(shown_post_id(q_item.get('post') or {'id': q_item.get('post_id')}))}</code> (queued for retry).")
                 finally:
                     shutil.rmtree(tmp_ap, ignore_errors=True)
         return sent_q
