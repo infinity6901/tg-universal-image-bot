@@ -4090,10 +4090,10 @@ def _env_on(name: str) -> bool:
 
 
 def self_update() -> str:
-    """Download the newest script and replace this file. Returns 'updated', 'current' or 'failed'.
+    """Download the newest script and enabled companion files; return status.
 
     When configured, the download must match the SHA-256 pin. It must also look like this script and compile.
-    The old file is kept as <name>.py.bak, and any problem leaves the current version in place.
+    Reverse-image search also downloads sauce_lookup.py beside this script. Previous files are backed up.
     """
     url = (os.environ.get("SELF_UPDATE_URL") or SELF_UPDATE_URL_DEFAULT).strip()
     expected_sha256 = (os.environ.get("SELF_UPDATE_SHA256") or "").strip().lower()
@@ -4115,16 +4115,45 @@ def self_update() -> str:
         if "def main(" not in text or "danbooru-tg-bot" not in text:
             raise ValueError("download does not look like this script")
         compile(text, str(me), "exec")                       # refuse files with syntax errors
-        if text == me.read_text(encoding="utf-8").replace("\r\n", "\n"):
+        files_to_install = []
+        if _env_on("SAUCE_LOOKUP_ENABLED") and "from sauce_lookup import " in text:
+            companion_url = urllib.parse.urlunsplit((
+                parsed_url.scheme, parsed_url.netloc,
+                parsed_url.path.rsplit("/", 1)[0] + "/sauce_lookup.py", "", "",
+            ))
+            companion_req = urllib.request.Request(
+                companion_url, headers={"User-Agent": UA, "Cache-Control": "no-cache"}
+            )
+            with urllib.request.urlopen(companion_req, timeout=30) as r:
+                companion_raw = r.read(2 * 1024 * 1024 + 1)
+            if len(companion_raw) > 2 * 1024 * 1024:
+                raise ValueError("sauce_lookup.py download is unexpectedly large")
+            companion_text = companion_raw.decode("utf-8").replace("\r\n", "\n")
+            if "class TelegramBot" not in companion_text or "def handle_inline_query" not in companion_text:
+                raise ValueError("downloaded sauce_lookup.py does not look like the reverse-search module")
+            companion_path = me.with_name("sauce_lookup.py")
+            compile(companion_text, str(companion_path), "exec")
+            old_companion = companion_path.read_text(encoding="utf-8").replace("\r\n", "\n") if companion_path.exists() else None
+            if companion_text != old_companion:
+                files_to_install.append((companion_path, companion_text))
+        if text != me.read_text(encoding="utf-8").replace("\r\n", "\n"):
+            files_to_install.append((me, text))
+        if not files_to_install:
             return "current"
-        tmp = me.with_name(me.name + ".new")
+        staged = []
         try:
-            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-            shutil.copy2(me, me.with_name(me.name + ".bak")) # one-step rollback if ever needed
-            os.replace(tmp, me)
+            for target, content in files_to_install:
+                tmp = target.with_name(target.name + ".new")
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+                staged.append((target, tmp))
+            for target, tmp in staged:
+                if target.exists():
+                    shutil.copy2(target, target.with_name(target.name + ".bak"))
+                os.replace(tmp, target)
         finally:
-            tmp.unlink(missing_ok=True)
+            for _target, tmp in staged:
+                tmp.unlink(missing_ok=True)
         return "updated"
     except Exception as exc:
         log(f"[WARN] self-update skipped: {exc}")
