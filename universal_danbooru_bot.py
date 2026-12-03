@@ -5077,7 +5077,8 @@ _RATING_WORDS = {
 _ENV_ONLY_KEYS = {
     "telegram_bot_token", "token", "admin_user_id", "admin_ids",
     "danbooru_login", "danbooru_api_key", "login", "api_key",
-    "gelbooru_user_id", "gelbooru_api_key", "wallhaven_api_key",
+    "gelbooru_user_id", "gelbooru_api_key", "konachan_login", "konachan_api_key",
+    "konachan_password_hash", "wallhaven_api_key",
     "github_token", "self_update", "self_update_url", "self_update_sha256",
     "self_update_hours", "data_dir", "port", "run_mode", "publish",
     "telegram_api", "danbooru_url", "tz",
