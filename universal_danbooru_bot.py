@@ -2374,8 +2374,20 @@ def build_groups(cfg: Config) -> Dict[str, List[str]]:
                     bucket.append(t)
                 owner.setdefault(t, label)
         return groups
-    if cfg.bot_preset == "series" and cfg.series_tags:
-        return discover_series_characters(cfg)
+    # Mixed focus can contain series, free tags, and explicitly selected
+    # characters. Include the series roster and preserve the explicit chars.
+    if cfg.bot_preset in ("series", "mixed"):
+        if cfg.series_tags:
+            groups = discover_series_characters(cfg)
+        for item in cfg.focus_items:
+            if item.get("kind") == "char":
+                char_tag = _norm_tag(str(item.get("value") or ""))
+                if char_tag:
+                    label = pretty_name(char_tag)
+                    bucket = groups.setdefault(label, [])
+                    if char_tag not in bucket:
+                        bucket.append(char_tag)
+        return groups
     return {}
 
 
