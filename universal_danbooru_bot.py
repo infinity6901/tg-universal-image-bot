@@ -2182,7 +2182,7 @@ class DeliveryEngine:
                 "chat_id": self.cfg.chat_id,
                 "caption": make_caption(self.cfg, [picked], headline=headline),
                 "parse_mode": "HTML",
-            }, [(kind, f"{picked.pid}.{picked.ext}", picked.path)])
+            }, [(kind, f"{post_file_stem(picked.post)}.{picked.ext}", picked.path)])
             self.hist.add(picked.pid, picked.md5)
             self.queue.mark_stage(item["id"], "document", True)
             self.queue.complete(item["id"])
@@ -3317,7 +3317,7 @@ def reattribute_mascot(cfg: Config, item: "Picked") -> None:
     chars = str(item.post.get("tag_string_character") or "").lower().split()
     real = [c for c in chars if not is_mascot_tag(cfg, c)]
     if len(real) == 1:
-        log(f"[INFO] post {item.pid} found under {item.tag} also shows {real[0]}; credited to {real[0]}")
+        log(f"[INFO] post {shown_post_id(item.post)} found under {item.tag} also shows {real[0]}; credited to {real[0]}")
         item.tag = real[0]
         item.char_tag = pretty_name(real[0])
 
@@ -8677,7 +8677,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
                         SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
                     if chat_id:
-                        _send_admin_msg(cfg, chat_id, f"✅ Published approved post <code>{item.pid}</code>." if n else f"⚠️ Failed to publish post <code>{item.pid}</code>.")
+                        _send_admin_msg(cfg, chat_id, f"✅ Published approved post <code>{html.escape(shown_post_id(item.post))}</code>." if n else f"⚠️ Failed to publish post <code>{html.escape(shown_post_id(item.post))}</code>.")
                 finally:
                     shutil.rmtree(tmp_ap, ignore_errors=True)
             elif action == "backup":
