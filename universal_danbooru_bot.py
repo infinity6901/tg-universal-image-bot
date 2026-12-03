@@ -2869,7 +2869,11 @@ def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[
 def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> List[dict]:
     """Fetch random wallpapers/art from Wallhaven API v1 and normalize to Danbooru shape."""
     base = cfg.wallhaven_url
-    clean_q = re.sub(r"[()]+", " ", query_tag.replace("_", " ")).strip()
+    if "," in query_tag or "+" in query_tag:
+        terms = [re.sub(r"[()]+", " ", t.replace("_", " ")).strip() for t in re.split(r"[,+]", query_tag) if t.strip()]
+        clean_q = " ".join("+" + t for t in terms)
+    else:
+        clean_q = re.sub(r"[()]+", " ", query_tag.replace("_", " ")).strip()
     if clean_q.lower() in ("1girl", "1boy", "solo"):
         clean_q = "anime"
     r_set = set(cfg.ratings) if cfg.ratings else {"g", "s", "q", "e"}
@@ -2933,6 +2937,8 @@ def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> Li
 
 def fetch_source_posts(cfg: Config, source: str, query_tag: str, narrow: str = "", wp_kind: str = "") -> List[dict]:
     src_name = _norm_source(source) or "danbooru"
+    if src_name != "wallhaven" and ("," in query_tag or "+" in query_tag):
+        query_tag = " ".join(_norm_tag(t) for t in re.split(r"[,+]", query_tag) if t.strip())
     if src_name == "danbooru":
         rows = fetch_random_posts(cfg, query_tag, narrow)
         for r in rows:
@@ -3811,6 +3817,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
     try:
         claimed: Set[int] = set()
         tags = list(info["tags"])
+        query_tags = list(info.get("_query_tags") or [])
         plan = rating_plan if rating_plan else [(list(cfg.ratings), cfg.bday_count)]
         for seg_ratings, seg_cnt in plan:
             if STOP.is_set() or seg_cnt <= 0:
@@ -3825,20 +3832,30 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
             for _ in range(14):                              # random samples until this segment is full
                 if len(picked) >= seg_target or STOP.is_set():
                     break
-                tag = random.choice(tags)
+                # Booru APIs commonly accept at most two search tags. Use those to
+                # fetch a candidate set and apply remaining terms against post tags locally.
+                tag = (",".join(query_tags if source_override == "wallhaven" else query_tags[:2])
+                       if query_tags else random.choice(tags))
                 try:
                     b_srcs = [source_override] if source_override else (list(cfg.sources) or ["danbooru"])
-                    posts = fetch_source_posts(cfg, random.choice(b_srcs), tag, narrow)
+                    src = random.choice(b_srcs)
+                    if query_tags and src == "wallhaven":
+                        tag = ",".join(query_tags)  # Wallhaven supports +tag AND terms in its search API.
+                    posts = fetch_source_posts(cfg, src, tag, "" if query_tags else narrow)
+                    if query_tags and src != "wallhaven" and len(query_tags) > 2:
+                        extra = set(query_tags[2:])
+                        posts = [p for p in posts if extra <= {t.lower() for t in str(p.get("tag_string") or "").split()}]
                 except Exception as exc:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
                     continue
                 time.sleep(1)
-                ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, set(tags), state=state)]
+                own_tags = None if query_tags else set(tags)
+                ok = [p for p in posts if post_is_acceptable(cfg, hist, claimed, p, own_tags, state=state)]
                 log(f"[INFO] {label} ({tag}): {len(posts)} posts fetched, {len(ok)} pass the filters, "
                     f"{sum(1 for p in ok if choose_variant(cfg, p))} sendable")
                 while len(picked) < seg_target:
-                    item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, set(tags), state=state)
+                    item = _pick_from(cfg, hist, claimed, posts, tmp_root, label, tag, own_tags, state=state)
                     if not item:
                         break
                     picked.append(item)
@@ -4730,7 +4747,7 @@ ADMIN_MENU_COMMANDS = [
     {"command": "skip", "description": "Skip the next scheduled slot"},
     {"command": "sources", "description": "Toggle image sources: /sources [use|add|del|wp]"},
     {"command": "focus", "description": "View/switch bot focus: /focus [add|del|weight|series|tags|genshin|all|reset]"},
-    {"command": "tag", "description": "Search official Danbooru tags: /tag [series|char|artist|general] <query>"},
+                    {"command": "tag", "description": "Search tag catalogs: /tag [source] <query>"},
     {"command": "profiles", "description": "List content tag profiles"},
     {"command": "setprofile", "description": "Switch active profile: /setprofile <name>"},
     {"command": "char", "description": "Custom chars: /char [add|del|find] ..."},
@@ -5927,6 +5944,78 @@ def _search_danbooru_char_tags(cfg: Config, query: str, limit: int = 10) -> List
     return [(name, cnt) for name, _cid, cnt in _search_danbooru_tags(cfg, query, category="char", limit=limit)]
 
 
+def _search_source_tags(cfg: Config, source: str, query: str, category: str = "", limit: int = 10) -> List[Tuple[str, str, int]]:
+    """Search one source's tag catalog; results are (name, category, post_count)."""
+    source = _norm_source(source)
+    query = query.strip()
+    if not source or not query:
+        return []
+    if source == "danbooru":
+        return [(name, _DANBOORU_CAT_LABELS.get(cid, "Tag"), count)
+                for name, cid, count in _search_danbooru_tags(cfg, query, category, limit)]
+
+    if source in ("yandere", "konachan"):
+        base = cfg.yandere_url if source == "yandere" else cfg.konachan_url
+        params = {"name_pattern": f"*{_norm_tag(query)}*", "limit": str(limit), "order": "count"}
+        rows = _http_get_json(f"{base}/tag.json?{urllib.parse.urlencode(params)}",
+                              {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
+        out = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not row.get("name"):
+                continue
+            typ = int(row.get("type") or row.get("category") or 0)
+            label = _DANBOORU_CAT_LABELS.get(typ, "Tag")
+            if category and category in _DANBOORU_CAT_IDS and typ != int(_DANBOORU_CAT_IDS[category]):
+                continue
+            out.append((str(row["name"]), label, int(row.get("count") or row.get("post_count") or 0)))
+        return out[:limit]
+
+    if source == "gelbooru":
+        query = _norm_tag(query)
+        params = {
+            "page": "dapi", "s": "tag", "q": "index", "json": "1",
+            "name_pattern": f"%{query}%", "orderby": "count", "order": "DESC", "limit": str(limit),
+        }
+        if cfg.gelbooru_user_id and cfg.gelbooru_api_key:
+            params["user_id"] = cfg.gelbooru_user_id
+            params["api_key"] = cfg.gelbooru_api_key
+        data = _http_get_json(f"{cfg.gelbooru_url}/index.php?{urllib.parse.urlencode(params)}",
+                              {"User-Agent": UA, "Accept": "application/json", "Referer": cfg.gelbooru_url + "/"})
+        rows = data.get("tag", []) if isinstance(data, dict) else data
+        if isinstance(rows, dict):
+            rows = [rows]
+        out = []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not row.get("name"):
+                continue
+            typ = int(row.get("type") or row.get("category") or 0)
+            label = _DANBOORU_CAT_LABELS.get(typ, "Tag")
+            if category and category in _DANBOORU_CAT_IDS and typ != int(_DANBOORU_CAT_IDS[category]):
+                continue
+            out.append((str(row["name"]), label, int(row.get("count") or row.get("post_count") or 0)))
+        return out[:limit]
+
+    # Wallhaven exposes fuzzy tag/keyword search and tag details, but no tag-list endpoint.
+    # Inspect only a few matching wallpapers to keep this lookup within its API rate limit.
+    params = {"q": query, "sorting": "relevance", "purity": "100", "page": "1"}
+    headers = {"User-Agent": UA, "Accept": "application/json", "Referer": cfg.wallhaven_url + "/"}
+    if cfg.wallhaven_api_key:
+        headers["X-API-Key"] = cfg.wallhaven_api_key
+    data = _http_get_json(f"{cfg.wallhaven_url}/api/v1/search?{urllib.parse.urlencode(params)}", headers)
+    rows = data.get("data", []) if isinstance(data, dict) else []
+    found: Dict[str, Tuple[str, int]] = {}
+    for row in rows[:3] if isinstance(rows, list) else []:
+        wid = str(row.get("id") or "") if isinstance(row, dict) else ""
+        if not wid:
+            continue
+        detail = _http_get_json(f"{cfg.wallhaven_url}/api/v1/w/{urllib.parse.quote(wid)}", headers)
+        info = detail.get("data", {}) if isinstance(detail, dict) else {}
+        for tag in info.get("tags", []) if isinstance(info, dict) else []:
+            if isinstance(tag, dict) and query.lower() in str(tag.get("name") or "").lower():
+                found[str(tag["name"])] = (str(tag.get("category") or "Tag"), 0)
+    return [(name, label, count) for name, (label, count) in list(found.items())[:limit]]
+
+
 def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
     """Parse '/focus add series honkai:_star_rail 2, series chainsaw_man 3' -> [{'kind','value','weight'}]."""
     out: List[dict] = []
@@ -6091,7 +6180,7 @@ def _build_focus_view(cfg: Config, state: State) -> str:
         "• <code>/focus del chainsaw_man</code> · <code>/focus weight chainsaw_man 5</code>",
         "• <code>/focus series honkai:_star_rail</code> · <code>/focus tags scenery</code>",
         "• <code>/focus genshin</code> · <code>/focus all</code> · <code>/focus reset</code>",
-        "• <code>/tag series star rail</code> (find official Danbooru tags)",
+        "• <code>/tag gelbooru char firefly</code> · <code>/tag all scenery</code>",
     ])
     return "\n".join(lines)
 
@@ -6500,7 +6589,7 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/focus genshin</code> / <code>/focus all</code> — Switch to Genshin roster or all Danbooru",
             "• <code>/focus hashtags #HSR #Anime</code> (or <code>none</code>) — Override default caption hashtags",
             "• <code>/focus reset</code> — Revert focus back to <code>.env</code>",
-            "• <code>/tag [series|char|artist|general] &lt;query&gt;</code> — Search official Danbooru tags &amp; aliases",
+            "• <code>/tag [source|all] [series|char|artist|general] &lt;query&gt;</code> — Search source tag catalogs",
             "• <code>/profiles</code> / <code>/setprofile &lt;name&gt;</code> — View or switch quality profiles",
         ]
     elif t == "chars":
@@ -6980,41 +7069,51 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                     if not args:
                         _send_admin_msg(
                             cfg, chat_id,
-                            "🔍 <b>Search Official Danbooru Tags</b>\n\n"
-                            "Usage: <code>/tag [series|char|artist|general] &lt;query&gt;</code>\n"
+                            "🔍 <b>Search Source Tag Catalogs</b>\n\n"
+                            "Usage: <code>/tag [source|all] [series|char|artist|general] &lt;query&gt;</code>\n"
                             "Examples:\n"
-                            "• <code>/tag series star rail</code>\n"
-                            "• <code>/tag char firefly</code>\n"
-                            "• <code>/tag scenery</code>"
+                            "• <code>/tag gelbooru char firefly</code>\n"
+                            "• <code>/tag all scenery</code>\n"
+                            "• <code>/tag series star rail</code> (searches active sources)"
                         )
                     else:
+                        source_list = list(cfg.sources) or ["danbooru"]
                         cat_filter = ""
                         q_parts = args
-                        if len(args) >= 2 and args[0].lower() in _DANBOORU_CAT_IDS:
-                            cat_filter = args[0].lower()
+                        explicit_src = _norm_source(args[0]) if args else ""
+                        if explicit_src:
+                            source_list = [explicit_src]
                             q_parts = args[1:]
+                        elif args and args[0].lower() == "all":
+                            source_list = list(VALID_SOURCES)
+                            q_parts = args[1:]
+                        if len(q_parts) >= 2 and q_parts[0].lower() in _DANBOORU_CAT_IDS:
+                            cat_filter = q_parts[0].lower()
+                            q_parts = q_parts[1:]
                         q_str = " ".join(q_parts).strip()
                         try:
-                            hits = _search_danbooru_tags(cfg, q_str, category=cat_filter, limit=12)
+                            hits = []
+                            errors = []
+                            for source_name in source_list:
+                                try:
+                                    source_hits = _search_source_tags(cfg, source_name, q_str, category=cat_filter, limit=8)
+                                    hits.extend((source_name, *hit) for hit in source_hits)
+                                except Exception as source_exc:
+                                    errors.append(f"{source_name}: {str(source_exc)[:90]}")
                             if not hits:
-                                _send_admin_msg(cfg, chat_id, f"No official Danbooru tags found for <code>{html.escape(q_str)}</code>.")
+                                tail = ("\n\n" + html.escape("; ".join(errors))) if errors else ""
+                                _send_admin_msg(cfg, chat_id, f"No tags found for <code>{html.escape(q_str)}</code> in <code>{html.escape(', '.join(source_list))}</code>.{tail}")
                             else:
                                 rows = []
-                                for tname, cid, cnt in hits:
-                                    clbl = _DANBOORU_CAT_LABELS.get(cid, "Tag")
-                                    rows.append(f"• <code>{html.escape(tname)}</code> <i>[{clbl}]</i> — {cnt:,} posts")
-                                top_name, top_cid, _ = hits[0]
-                                if top_cid == 3:
-                                    hint = f"\n\nUse: <code>/focus series {html.escape(top_name)}</code>"
-                                elif top_cid == 4:
-                                    hint = f"\n\nUse: <code>/char add {html.escape(pretty_name(top_name).lower())}={html.escape(top_name)}</code>"
-                                else:
-                                    hint = f"\n\nUse: <code>/focus tags {html.escape(top_name)}</code>"
+                                for src, tname, cat_label, cnt in hits:
+                                    count_label = f"{cnt:,} posts" if cnt else "count unavailable"
+                                    rows.append(f"• <code>{html.escape(tname)}</code> <i>[{html.escape(src)} · {html.escape(cat_label)}]</i> — {count_label}")
                                 cat_hdr = f" ({cat_filter})" if cat_filter else ""
+                                err_tail = ("\n\nSome sources failed: " + html.escape("; ".join(errors))) if errors else ""
                                 _send_admin_msg(
                                     cfg, chat_id,
-                                    f"🔍 <b>Official Danbooru Tags for '{html.escape(q_str)}'</b>{html.escape(cat_hdr)}\n\n"
-                                    + "\n".join(rows) + hint
+                                    f"🔍 <b>Tag results for '{html.escape(q_str)}'</b>{html.escape(cat_hdr)}\n\n"
+                                    + "\n".join(rows) + err_tail
                                 )
                         except Exception as exc:
                             _send_admin_msg(cfg, chat_id, f"❌ Tag search failed: <code>{html.escape(str(exc)[:200])}</code>")
@@ -8026,26 +8125,39 @@ def _parse_post_args(args: List[str]) -> Tuple[str, Optional[List[Tuple[List[str
     return rest, None, cnt_arg
 
 
+def _parse_explicit_tag_query(raw: str) -> List[str]:
+    """Comma or plus separates AND terms; spaces inside a term become tag underscores."""
+    if "," not in raw and "+" not in raw:
+        return []
+    terms = [_norm_tag(part) for part in re.split(r"[,+]", raw) if part.strip()]
+    return terms if len(terms) >= 2 else []
+
+
 def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, state: Optional[State] = None,
                    rating_plan: Optional[List[Tuple[List[str], int]]] = None,
                    source_override: str = "") -> Tuple[int, str]:
     """Post a solo spotlight album for a requested character name or tag."""
-    chars = apply_gender_overrides(cfg, get_characters(cfg))
-    want = char_query.strip().lower()
-    label = next((l for l, v in chars.items()
-                  if l.lower() == want or {default_tag(want), _norm_tag(want)} & set(v["tags"])), None)
-    if label:
-        info = chars[label]
+    query_tags = _parse_explicit_tag_query(char_query)
+    if query_tags:
+        label = " + ".join(pretty_name(t) for t in query_tags)
+        info = {"tags": query_tags, "_query_tags": query_tags, "gender": "unknown"}
     else:
-        resolved_tag = default_tag(want, cfg.series_tags)
-        try:
-            matches = _search_danbooru_tags(cfg, want, "char", limit=3)
-            if matches:
-                resolved_tag = matches[0][0]
-        except Exception:
-            pass
-        label = pretty_name(want)
-        info = {"tags": [resolved_tag], "gender": "unknown"}
+        chars = apply_gender_overrides(cfg, get_characters(cfg))
+        want = char_query.strip().lower()
+        label = next((l for l, v in chars.items()
+                      if l.lower() == want or {default_tag(want), _norm_tag(want)} & set(v["tags"])), None)
+        if label:
+            info = chars[label]
+        else:
+            resolved_tag = default_tag(want, cfg.series_tags)
+            try:
+                matches = _search_danbooru_tags(cfg, want, "char", limit=3)
+                if matches:
+                    resolved_tag = matches[0][0]
+            except Exception:
+                pass
+            label = pretty_name(want)
+            info = {"tags": [resolved_tag], "gender": "unknown"}
 
     orig_bday_count = cfg.bday_count
     orig_bday_msg = cfg.bday_message
