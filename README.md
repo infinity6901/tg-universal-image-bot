@@ -1,6 +1,6 @@
 # Universal Danbooru Telegram Bot
 
-A single-file Python bot that discovers images from Danbooru and publishes them to a Telegram chat or channel. It can run as a one-shot job or as a long-running scheduler, and it supports character rosters, arbitrary tag themes, content profiles, manual approval, wallpaper drops, birthday posts, HoYoLAB official posts, backups, and an admin dashboard.
+A Python bot that discovers images from Danbooru and publishes them to a Telegram chat or channel. It can run as a one-shot job or as a long-running scheduler, and it supports character rosters, arbitrary tag themes, content profiles, manual approval, wallpaper drops, birthday posts, HoYoLAB official posts, backups, an admin dashboard, and optional reverse image search.
 
 The project is `universal_danbooru_bot.py`. It uses only the Python standard library; there is no `pip install` step and no database server. The minimum supported version is Python 3.8.
 
@@ -17,6 +17,7 @@ The project is `universal_danbooru_bot.py`. It uses only the Python standard lib
 - Can require manual admin approval before publishing.
 - Can schedule PC/mobile wallpaper drops, character birthdays, channel hashtag indexes, and HoYoLAB official content.
 - Includes a Telegram admin DM dashboard, durable retry queues, delivery uncertainty tracking, data backups, and restore options.
+- Optional SauceNAO and trace.moe reverse image search, with per-user keys and filters, caching, spoiler tags, and Telegram inline mode.
 - Streams media to keep memory usage modest. The bot stores history, settings, queues, and caches in `data/`.
 
 ## Requirements
@@ -75,7 +76,7 @@ Keep `.env` private. It contains the bot token and may contain a GitHub token. T
 | `all` | Broad character/tag behavior; with `auto`, the default falls back to the built-in character collection. |
 | `genshin` | Enables the built-in Genshin roster and defaults Genshin birthday and HoYoLAB features on. |
 
-`SERIES_TAGS` uses Danbooru copyright tags such as `honkai:_star_rail`. In `series` mode the character roster is discovered only from single-franchise posts (crossovers are ignored, and a character must appear at least twice), and scheduled posts and wallpapers must carry one of the series tags. Manual `/post <character>` spotlights and birthdays are not restricted this way, and neither are rosters you set yourself with `CHARACTERS` or `CHARACTER_TAGS`. Separate multiple entries with commas, semicolons, or newlines. `SEARCH_TAGS` uses Danbooru search tags such as `landscape`, `sky`, or `architecture`.
+`SERIES_TAGS` uses Danbooru copyright tags such as `honkai:_star_rail`. Separate multiple entries with commas, semicolons, or newlines. `SEARCH_TAGS` uses Danbooru search tags such as `landscape`, `sky`, or `architecture`.
 
 `CHARACTERS` is a comma-separated roster restriction. `CHARACTER_TAGS` adds or overrides Danbooru tags using `display name=tag1|tag2; another name=tag`. Aliases merge with built-in aliases for known characters. Use Danbooru tag syntax with underscores and parenthetical series names where needed.
 
@@ -85,17 +86,11 @@ Keep `.env` private. It contains the bot token and may contain a GitHub token. T
 - `RATING` accepts `g`, `s`, `q`, `e`, comma-separated combinations, or `any`. The default is `g`.
 - `REQUIRE_TAGS` requires every listed tag. Prefix a tag with `-` to exclude it. `EXCLUDE_TAGS` adds exclusions; use `none` to disable its defaults.
 - `MIN_ASPECT` and `MAX_ASPECT` filter width divided by height.
-- `MASCOT_TAGS` (e.g. `pochita`) lists mascot or secondary characters. A post found under a mascot that also tags exactly one real character is credited to that character (hashtag and series hashtag), so Power in a Pochita shirt is posted as `#Power`; a post with only the mascot stays `#Pochita`; a post found under a mascot with two or more real characters is skipped. Searches for the real character are unaffected. Admin DM: `/set mascots pochita`, `/unset mascots`.
-- `ARTIST_CREDIT=1` (default) adds the artist's name to captions; set it to `0` to omit it.
-- `DEFAULT_HASHTAGS` and `EXTRA_HASHTAGS` are channel hashtags; see the hashtag note below.
 - `MIN_SCORE` and `MIN_POSTS` set score and roster discovery thresholds.
 - `SCORE_WEIGHT` controls how strongly high-scoring candidates are favored; `0` samples candidates evenly.
 - `STRICT_CHARACTER=1` rejects posts tagged with additional characters.
-- `FAVORITES` uses comma-separated names with optional weights, such as `furina=3, xiao=1`. Favorites are a boost, not a restriction. `FAVORITES_CHANCE` (default `65`) is the percent chance a batch includes favorites; `FAVORITES_MIN` (default `1`) and `FAVORITES_MAX` (default: half of `IMAGES_PER_RUN`, at least 1) bound how many favorites go into such a batch, and the rest come from the normal pool.
-- `GENDER=random` chooses one gender for an entire batch, using `FEMALE_CHANCE` (default `65`, percent) or, if that is empty, `100 - MALE_CHANCE`; `GENDER_MAX_STREAK` (default `2`) limits how many batches in a row can have the same gender. `female`, `male`, or `any` control selection directly. Use `GENDER_OVERRIDES` to correct guesses.
-- `DISCOVER_MAX_CHARS` (default `80`) caps how many characters series discovery keeps.
-- `DEFAULT_HASHTAGS` sets the channel hashtags (empty means automatic) and `EXTRA_HASHTAGS` adds more; `none` disables either.
-- `ACTIVE_PROFILE` selects the starting content profile (default `default`).
+- `FAVORITES` uses comma-separated names with optional weights, such as `furina=3, xiao=1`. Favorites are a boost, not a restriction.
+- `GENDER=random` chooses one gender for an entire batch; `female`, `male`, or `any` control selection directly. Use `GENDER_OVERRIDES` to correct guesses.
 
 The bot tracks sent post IDs and MD5 hashes in `data/history.json`, preventing repeat posts while the history is retained. `MAX_HISTORY` controls its capacity.
 
@@ -123,13 +118,21 @@ Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`
 
 ### Wallpapers and birthdays
 
-`WALLPAPER_PER_DAY=0` disables scheduled wallpaper drops. `WALLPAPER_HOUR` accepts `9`, `09:30`, `6:30 am`, or `18:45`; multiple daily drops are spaced through the day. `WALLPAPER_TYPE` chooses `pc` or `mobile`. `WALLPAPER_SEND=both` sends a preview and then the original file; `document` sends only the original. `WALLPAPER_COUNT` (default `1`, max `5`) sets images per drop. `WALLPAPER_MAX_MB` and `WALLPAPER_MIN_PX` filter candidates.
+`WALLPAPER_PER_DAY=0` disables scheduled wallpaper drops. `WALLPAPER_HOUR` accepts `9`, `09:30`, `6:30 am`, or `18:45`; multiple daily drops are spaced through the day. `WALLPAPER_TYPE` chooses `pc` or `mobile`. `WALLPAPER_SEND=both` sends a preview and then the original file; `document` sends only the original. `WALLPAPER_MAX_MB` and `WALLPAPER_MIN_PX` filter candidates.
 
 `BIRTHDAYS=1` enables birthday spotlights for the configured roster. Defaults vary: birthdays default on for the Genshin preset or when `CUSTOM_BIRTHDAYS` is set, otherwise off. `CUSTOM_BIRTHDAYS` uses `name=MM-DD; another=MM-DD`. `BIRTHDAY_MESSAGE` supports `{name}` and `{date}`. `BIRTHDAY_IMAGES` controls spotlight size.
 
+### Reverse image search
+
+Set `SAUCE_LOOKUP_ENABLED=1` to add `/sauce`, `/sfw`, `/nsfw`, `/art`, and `/anime` commands to the same bot and long-polling process. In a private chat, sending an image starts a general source search automatically. In groups, reply to an image with one of the search commands. Results can include SauceNAO source links or trace.moe anime episode/timestamp links. `/sfw` reduces adult database results but cannot guarantee that every result is safe; NSFW titles and tags are spoiler-wrapped by default.
+
+Set `SAUCENAO_API_KEY` for shared SauceNAO searches. Users can instead privately set their own key with `/setkey` and remove it with `/delkey`; personal keys are stored only in the local SQLite cache database and are excluded from backups. `/setmask dbmask <integer>` and `/setmask dbmaski <integer>` customize SauceNAO database inclusion/exclusion. `/spoiler` toggles spoiler formatting per chat, and `/quota` shows cache and quota information. `TRACE_MOE_API_KEY` is optional. `/anime` uses trace.moe directly; general `/sauce` and `/sfw` searches can fall back to trace.moe when SauceNAO has no strong match.
+
+Inline queries such as `@your_bot art https://example.com/image.jpg` require enabling inline mode for the bot with BotFather. Inline image URLs are limited to public HTTP(S) hosts and are fetched with SSRF checks. User-provided images are uploaded to SauceNAO or trace.moe for matching; enable this feature only if that data flow is acceptable. Reverse search is available in `--loop` mode, which runs the bot's single Telegram poller. Avoid running multiple instances with the same bot token.
+
 ### HoYoLAB official content
 
-For the Genshin preset, `HOYOLAB_OFFICIAL` defaults on; for other presets it defaults off. Set it to `1` to enable checks. Individual switches (`HOYOLAB_BIRTHDAYS`, `HOYOLAB_CALENDARS`, `HOYOLAB_SPECIALS`, `HOYOLAB_WALLPAPERS`) control birthdays, monthly calendars, special art, and official wallpaper series. `HOYOLAB_UID` selects the official account and `HOYOLAB_INTERVAL_MINUTES` controls polling in loop mode.
+For the Genshin preset, `HOYOLAB_OFFICIAL` defaults on; for other presets it defaults off. Set it to `1` to enable checks. Individual switches control birthdays, monthly calendars, special art, and official wallpaper series. `HOYOLAB_UID` selects the official account and `HOYOLAB_INTERVAL_MINUTES` controls polling in loop mode.
 
 ### Channel index
 
@@ -137,13 +140,13 @@ For the Genshin preset, `HOYOLAB_OFFICIAL` defaults on; for other presets it def
 
 ### Backup and restore
 
-The bot can create a ZIP backup from `/backup`, send it to the admin, and optionally sync a snapshot to a private GitHub Gist. Configure `BACKUP_GIST_ID`, `GITHUB_TOKEN` (with Gist access), and optionally `BACKUP_GIST_FILE`. `BACKUP_INTERVAL_HOURS=0` disables scheduled Gist backups. `BACKUP_CHAT_ID` optionally sends `/backup` ZIP files to a chat other than the admin DM. A fresh host can automatically restore from the configured Gist when its history file is missing.
+The bot can create a ZIP backup from `/backup`, send it to the admin, and optionally sync a snapshot to a private GitHub Gist. Configure `BACKUP_GIST_ID`, `GITHUB_TOKEN` (with Gist access), and optionally `BACKUP_GIST_FILE`. `BACKUP_INTERVAL_HOURS=0` disables scheduled Gist backups. A fresh host can automatically restore from the configured Gist when its history file is missing.
 
 You can also send/reply to a ZIP backup with `/restore`, or use `/restore gist`. ZIP restore accepts only the bot's recognized JSON data files and enforces decompression limits. Restoring replaces local state and restarts the bot.
 
 ### Self-update
 
-Self-update is off by default (`SELF_UPDATE=0`). When enabled it checks every `SELF_UPDATE_HOURS` (default `6`; `0` disables the periodic check). It replaces this script with a downloaded version only when `SELF_UPDATE` is enabled or an admin requests `/update`. `SELF_UPDATE_SHA256` is optional: when set, it must be the trusted, exact 64-character SHA-256 digest of the script and a mismatch prevents replacement; when blank, the bot still requires an HTTPS URL and a script that passes its content and syntax checks, but skips digest verification. `SELF_UPDATE_URL` defaults to `https://raw.githubusercontent.com/infinity6901/tg-universal-image-bot/main/universal_danbooru_bot.py`.
+Self-update is off by default (`SELF_UPDATE=0`). It replaces this script with a downloaded version only when `SELF_UPDATE` is enabled or an admin requests `/update`. `SELF_UPDATE_SHA256` is optional: when set, it must be the trusted, exact 64-character SHA-256 digest of the script and a mismatch prevents replacement; when blank, the bot still requires an HTTPS URL and a script that passes its content and syntax checks, but skips digest verification. `SELF_UPDATE_URL` defaults to `https://raw.githubusercontent.com/infinity6901/tg-universal-image-bot/main/universal_danbooru_bot.py`.
 
 ## Command-line options
 
@@ -202,6 +205,7 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 - **403 from Telegram:** confirm the bot is a channel admin and has posting permission, or start a private chat with the bot first.
 - **No candidates:** loosen `MIN_SCORE`, `MIN_POSTS`, aspect bounds, required tags, or exclusions; check Danbooru availability with `--check`.
 - **Admin commands do nothing:** configure the correct numeric `ADMIN_USER_ID`, run with `--loop`, and DM the bot in a private chat.
+- **Reverse search returns no match:** set `SAUCE_LOOKUP_ENABLED=1`, provide a `SAUCENAO_API_KEY` or set a personal key with `/setkey`, and confirm inline mode in BotFather if using inline queries.
 - **Schedule times are wrong:** check `TZ` and confirm the host has timezone data. `WALLPAPER_HOUR` and `BIRTHDAY_HOUR` accept local clock formats.
 - **Gist restore fails:** confirm Gist ID, filename, token permissions, and that the Gist contains a backup created by this bot.
 - **Self-update is skipped:** check logs for URL, download, content, or configured digest validation errors.
@@ -212,11 +216,12 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 - Only give `ADMIN_USER_ID` access to trusted people. Admins can publish, modify live configuration, and restore saved state.
 - Self-update is code execution by design. A configured SHA-256 pin verifies the exact script; leaving it blank skips that integrity check.
 - A Gist backup may contain bot history, configuration overrides, chat identifiers, and queue records. Keep the Gist private and protect its token.
-- Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point `TELEGRAM_API` or `DANBOORU_URL` (or set `DANBOORU_LOGIN`/`DANBOORU_API_KEY` for a private account) at untrusted hosts.
+- Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
 
 ## Repository contents
 
-- `universal_danbooru_bot.py` — the bot implementation.
+- `universal_danbooru_bot.py` — the main bot, scheduler, admin dashboard, and publisher.
+- `sauce_lookup.py` — the optional SauceNAO/trace.moe search engine and cache.
 - `.env.example` — full configuration template with defaults and explanations.
 - `.gitignore` — excludes secrets, runtime state, and temporary files.
 
