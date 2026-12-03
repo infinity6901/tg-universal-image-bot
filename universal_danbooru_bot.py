@@ -3406,8 +3406,43 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
             log(f"[WARN] post {post['id']}: {exc}")
             continue
         claimed.add(int(post["id"]))
-        log(f"[PICK] {label} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
+        source = str(post.get("_source") or "danbooru")
+        log(f"[PICK] {label} -> post {post['id']} via {source} ({dest.stat().st_size // 1024} KB)")
         return Picked(post, label, dest, ext, tag)
+    return None
+
+
+def _pick_from_active_sources(
+    cfg: Config, hist: History, claimed: Set[int], tmp_root: Path,
+    label: str, tag: str, query_tag: str, sources: List[str],
+    own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
+    recent_artists: Optional[Set[str]] = None, state: Optional[State] = None,
+    series_check: bool = False, batch_gender: str = "",
+    used_tags: Optional[Set[str]] = None, narrow: str = "",
+) -> Optional[Picked]:
+    """Try each active source until one yields a downloadable post that passes local filters."""
+    order = list(dict.fromkeys(sources)) or ["danbooru"]
+    random.shuffle(order)
+    for index, source in enumerate(order):
+        source_query = query_tag
+        try:
+            posts = fetch_source_posts(cfg, source, source_query, narrow)
+        except Exception as exc:
+            log(f"[WARN] source {source} failed for '{source_query}': {exc}")
+            if index + 1 < len(order):
+                time.sleep(0.5)
+            continue
+        item = _pick_from(
+            cfg, hist, claimed, posts, tmp_root, label, tag, own_tags,
+            pfilters=pfilters, recent_artists=recent_artists, state=state,
+            series_check=series_check, batch_gender=batch_gender, used_tags=used_tags,
+        )
+        if item:
+            return item
+        suffix = "; trying another source" if index + 1 < len(order) else ""
+        log(f"[INFO] source {source} had no acceptable post for '{source_query}'{suffix}")
+        if index + 1 < len(order):
+            time.sleep(0.5)
     return None
 
 
@@ -3450,18 +3485,12 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 chosen_it = random.choices(items_mix, weights=weights_mix, k=1)[0]
                 qtag = str(chosen_it["value"])
                 ikind = str(chosen_it["kind"])
-                try:
-                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag, narrow=g_narrow)
-                except Exception as exc:
-                    log(f"[WARN] {exc}")
-                    time.sleep(2)
-                    continue
                 ctag = qtag.split()[0]
                 lbl = pretty_name(ctag)
-                item = _pick_from(
-                    cfg, hist, claimed, posts, tmp_root, lbl, ctag,
+                item = _pick_from_active_sources(
+                    cfg, hist, claimed, tmp_root, lbl, ctag, qtag, active_sources,
                     pfilters=pfilters, recent_artists=recent_artists, state=state,
-                    batch_gender=gender,
+                    batch_gender=gender, narrow=g_narrow,
                 )
                 if item:
                     if ikind in ("series", "tags"):
@@ -3490,26 +3519,37 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 if len(picked) >= cfg.count or STOP.is_set():
                     break
                 qtag = random.choice(search_tags)
-                try:
-                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag, narrow=g_narrow)
-                except Exception as exc:
-                    log(f"[WARN] {exc}")
-                    time.sleep(2)
-                    continue
                 ctag = qtag.split()[0]
                 lbl = pretty_name(ctag)
-                while len(picked) < cfg.count:
-                    item = _pick_from(
-                        cfg, hist, claimed, posts, tmp_root, lbl,
-                        ctag, pfilters=pfilters, recent_artists=recent_artists, state=state,
-                        batch_gender=gender,
-                    )
-                    if not item:
+                source_order = list(dict.fromkeys(active_sources)) or ["danbooru"]
+                random.shuffle(source_order)
+                for source_index, source in enumerate(source_order):
+                    try:
+                        posts = fetch_source_posts(cfg, source, qtag, narrow=g_narrow)
+                    except Exception as exc:
+                        log(f"[WARN] source {source} failed for '{qtag}': {exc}")
+                        if source_index + 1 < len(source_order):
+                            time.sleep(0.5)
+                        continue
+                    before = len(picked)
+                    while len(picked) < cfg.count:
+                        item = _pick_from(
+                            cfg, hist, claimed, posts, tmp_root, lbl, ctag,
+                            pfilters=pfilters, recent_artists=recent_artists, state=state,
+                            batch_gender=gender,
+                        )
+                        if not item:
+                            break
+                        _apply_post_character_label(cfg, item, ctag)
+                        reattribute_mascot(cfg, item)
+                        recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
+                        picked.append(item)
+                    if len(picked) >= cfg.count:
                         break
-                    _apply_post_character_label(cfg, item, ctag)
-                    reattribute_mascot(cfg, item)
-                    recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
-                    picked.append(item)
+                    if len(picked) == before:
+                        log(f"[INFO] source {source} had no acceptable post for '{qtag}'; trying another source")
+                    if source_index + 1 < len(source_order):
+                        time.sleep(0.5)
                 time.sleep(1)
         else:
             all_chars = apply_gender_overrides(cfg, get_characters(cfg))
@@ -3552,15 +3592,10 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 item: Optional[Picked] = None
                 for tag in tags:
                     attempts += 1
-                    try:
-                        posts = fetch_source_posts(cfg, random.choice(active_sources), tag)
-                    except Exception as exc:
-                        log(f"[WARN] {exc}")
-                        time.sleep(2)
-                        continue
-                    item = _pick_from(
-                        cfg, hist, claimed, posts, tmp_root, label, tag,
-                        set(all_chars[label]["tags"]), pfilters=pfilters, recent_artists=recent_artists, state=state,
+                    item = _pick_from_active_sources(
+                        cfg, hist, claimed, tmp_root, label, tag, tag, active_sources,
+                        own_tags=set(all_chars[label]["tags"]), pfilters=pfilters,
+                        recent_artists=recent_artists, state=state,
                         series_check=True, batch_gender=gender, used_tags=used_tags,
                     )
                     time.sleep(1)                         # be polite to Danbooru
@@ -3838,41 +3873,52 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
             tags = list(chars[label]["tags"])
             tag = random.choice(tags)
             tries += 1
-            try:
-                posts = fetch_source_posts(cfg, random.choice(wp_srcs), tag, wp_kind=kind)
-            except Exception as exc:
-                log(f"[WARN] {exc}")
-                time.sleep(2)
-                continue
-            time.sleep(1)
-            for post in order_posts(cfg, posts):
-                if label in used or not post_is_acceptable(cfg, hist, claimed, post, set(tags), state=state,
-                                                           series_check=True):
-                    continue
-                variant = wallpaper_variant(cfg, post, kind)
-                if not variant:
-                    continue
-                url, ext = variant
-                dest = tmp_root / f"{int(post['id'])}.{ext}"
+            ordered_sources = list(dict.fromkeys(wp_srcs)) or ["danbooru"]
+            random.shuffle(ordered_sources)
+            for source_index, wp_source in enumerate(ordered_sources):
                 try:
-                    download_file(cfg, url, dest, cfg.wp_max_bytes)
+                    posts = fetch_source_posts(cfg, wp_source, tag, wp_kind=kind)
                 except Exception as exc:
-                    log(f"[SKIP] wallpaper post {post['id']}: {exc}")
+                    log(f"[WARN] wallpaper source {wp_source} failed for '{tag}': {exc}")
+                    if source_index + 1 < len(ordered_sources):
+                        time.sleep(0.5)
                     continue
-                preview: Optional[Path] = None
-                if cfg.wp_send == "both":
-                    preview = _wallpaper_preview(cfg, post, url, dest, tmp_root)
-                    if preview is None:
-                        dest.unlink(missing_ok=True)
+                found = False
+                for post in order_posts(cfg, posts):
+                    if label in used or not post_is_acceptable(cfg, hist, claimed, post, set(tags), state=state,
+                                                               series_check=True):
                         continue
-                claimed.add(int(post["id"]))
-                used.add(label)
-                log(f"[WALLPAPER] {label} -> post {post['id']} ({dest.stat().st_size // 1024} KB)")
-                item = Picked(post, label, dest, ext, tag)
-                reattribute_mascot(cfg, item)
-                item.preview_path = preview
-                picked.append(item)
-                break
+                    variant = wallpaper_variant(cfg, post, kind)
+                    if not variant:
+                        continue
+                    url, ext = variant
+                    dest = tmp_root / f"{int(post['id'])}.{ext}"
+                    try:
+                        download_file(cfg, url, dest, cfg.wp_max_bytes)
+                    except Exception as exc:
+                        log(f"[SKIP] wallpaper post {post['id']}: {exc}")
+                        continue
+                    preview: Optional[Path] = None
+                    if cfg.wp_send == "both":
+                        preview = _wallpaper_preview(cfg, post, url, dest, tmp_root)
+                        if preview is None:
+                            dest.unlink(missing_ok=True)
+                            continue
+                    claimed.add(int(post["id"]))
+                    used.add(label)
+                    log(f"[WALLPAPER] {label} -> post {post['id']} via {wp_source} ({dest.stat().st_size // 1024} KB)")
+                    item = Picked(post, label, dest, ext, tag)
+                    reattribute_mascot(cfg, item)
+                    item.preview_path = preview
+                    picked.append(item)
+                    found = True
+                    break
+                if found:
+                    break
+                log(f"[INFO] wallpaper source {wp_source} had no acceptable post for '{tag}'; trying another source")
+                if source_index + 1 < len(ordered_sources):
+                    time.sleep(0.5)
+            time.sleep(1)
         if not picked:
             if resumed_sent == 0:
                 log(f"[WARN] no {kind} wallpaper found this time")
@@ -3934,6 +3980,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
         pfilters = profile_filters(cfg, prof)
         tags = list(info["tags"])
         query_tags = list(info.get("_query_tags") or [])
+        b_srcs = [source_override] if source_override else (list(cfg.sources) or ["danbooru"])
         use_series_check = (kind_label == "birthday") or (not query_tags and bool(info.get("_in_roster")))
         raw_gender = str(info.get("gender") or "").lower()
         batch_gender = raw_gender if (not query_tags and raw_gender in ("female", "male")) else ""
@@ -3954,49 +4001,48 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
             for _ in range(14):                              # random samples until this segment is full
                 if len(picked) >= seg_target or STOP.is_set():
                     break
-                # Booru APIs commonly accept at most two search tags. Use those to
-                # fetch a candidate set and apply remaining terms against post tags locally.
-                tag = (",".join(query_tags if source_override == "wallhaven" else query_tags[:2])
-                       if query_tags else random.choice(tags))
-                try:
-                    b_srcs = [source_override] if source_override else (list(cfg.sources) or ["danbooru"])
-                    src = random.choice(b_srcs)
-                    if query_tags and src == "wallhaven":
-                        tag = ",".join(query_tags)  # Wallhaven supports +tag AND terms in its search API.
-                    posts = fetch_source_posts(cfg, src, tag, "" if query_tags else narrow)
-                    if query_tags and src != "wallhaven" and len(query_tags) > 2:
+                own_tags = None if query_tags else set(tags)
+                tag = ",".join(query_tags[:2]) if query_tags else random.choice(tags)
+                source_order = list(dict.fromkeys(b_srcs)) or ["danbooru"]
+                random.shuffle(source_order)
+                for source_index, source in enumerate(source_order):
+                    source_tag = (
+                        ",".join(query_tags if source == "wallhaven" else query_tags[:2])
+                        if query_tags else tag
+                    )
+                    try:
+                        posts = fetch_source_posts(cfg, source, source_tag, "" if query_tags else narrow)
+                    except Exception as exc:
+                        log(f"[WARN] source {source} failed for '{source_tag}': {exc}")
+                        if source_index + 1 < len(source_order):
+                            time.sleep(0.5)
+                        continue
+                    if query_tags and source != "wallhaven" and len(query_tags) > 2:
                         extra = set(query_tags[2:])
                         posts = [p for p in posts if extra <= {t.lower() for t in str(p.get("tag_string") or "").split()}]
-                except Exception as exc:
-                    log(f"[WARN] {exc}")
-                    time.sleep(2)
-                    continue
-                time.sleep(1)
-                own_tags = None if query_tags else set(tags)
-                ok = [
-                    p for p in posts
-                    if post_is_acceptable(
-                        cfg, hist, claimed, p, own_tags, pfilters=seg_pfilters, state=state,
-                        series_check=use_series_check, batch_gender=batch_gender, used_tags=used_tags,
-                    )
-                ]
-                log(f"[INFO] {label} ({tag}): {len(posts)} posts fetched, {len(ok)} pass the filters, "
-                    f"{sum(1 for p in ok if choose_variant(cfg, p, pfilters=seg_pfilters))} sendable")
-                while len(picked) < seg_target:
-                    item = _pick_from(
-                        cfg, hist, claimed, posts, tmp_root, label, tag, own_tags,
-                        pfilters=seg_pfilters, recent_artists=recent_artists, state=state,
-                        series_check=use_series_check, batch_gender=batch_gender, used_tags=used_tags,
-                    )
-                    if not item:
+                    before = len(picked)
+                    while len(picked) < seg_target:
+                        item = _pick_from(
+                            cfg, hist, claimed, posts, tmp_root, label, tag, own_tags,
+                            pfilters=seg_pfilters, recent_artists=recent_artists, state=state,
+                            series_check=use_series_check, batch_gender=batch_gender, used_tags=used_tags,
+                        )
+                        if not item:
+                            break
+                        if not query_tags:
+                            prev_tag = item.tag
+                            reattribute_mascot(cfg, item)
+                            if item.tag != prev_tag:
+                                used_tags.add(item.tag.lower())
+                        recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
+                        picked.append(item)
+                    if len(picked) >= seg_target:
                         break
-                    if not query_tags:
-                        prev_tag = item.tag
-                        reattribute_mascot(cfg, item)
-                        if item.tag != prev_tag:
-                            used_tags.add(item.tag.lower())
-                    recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
-                    picked.append(item)
+                    if len(picked) == before:
+                        log(f"[INFO] source {source} had no acceptable post for '{source_tag}'; trying another source")
+                    if source_index + 1 < len(source_order):
+                        time.sleep(0.5)
+                time.sleep(1)
         if not picked:
             log(f"[WARN] no images for {label}'s {kind_label}")
             return 0
