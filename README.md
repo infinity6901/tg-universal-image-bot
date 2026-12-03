@@ -118,7 +118,9 @@ Set `ADMIN_USER_ID` to enable private admin commands and dashboard buttons. `APP
 
 Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`, `/wallpaper`, `/sources`, `/credentials`, `/official`, `/index`, `/pause`, `/resume`, `/queue`, `/retry`, `/config`, `/profiles`, `/setprofile`, `/set`, `/fav`, `/char`, `/ban`, `/backup`, `/restore`, and `/update`. The exact command list is also shown by `/help` in Telegram. Destructive operations use confirmation buttons.
 
-`/credentials` manages source API settings in the admin DM. Use `/credentials set gelbooru_user_id 12345` or `/credentials set gelbooru_api_key YOUR_KEY`; `/credentials` lists configured values in masked form, and `/credentials clear <key>` removes a saved override. Supported settings include Danbooru login/key/URL, Gelbooru user ID/key/URL, and Wallhaven API key/URL. Values are stored locally in `DATA_DIR/admin_credentials.json` and excluded from Gist and ZIP backups. Clearing an override restores the corresponding environment setting.
+`/credentials` manages source API settings in the admin DM. Use `/credentials set gelbooru_user_id 12345` or `/credentials set gelbooru_api_key YOUR_KEY`; `/credentials` lists configured values in masked form, and `/credentials clear <key>` removes a saved override. Supported settings include Danbooru login/key/URL, Gelbooru user ID/key/URL, Konachan login/API key/password hash/URL, and Wallhaven API key/URL. Values are stored locally in `DATA_DIR/admin_credentials.json` and excluded from Gist and ZIP backups. Clearing an override restores the corresponding environment setting.
+
+For Konachan API authentication, set `KONACHAN_LOGIN` and `KONACHAN_API_KEY` using the API key shown in your Konachan account. Both values must be set; the bot prefers this key when present. For older Moebooru API setups, `KONACHAN_PASSWORD_HASH` is supported as a fallback with the login; use Konachan's site-specific salted SHA-1 hash, never your plaintext password. If neither credential is configured, requests remain anonymous. In the admin DM, use `/credentials set konachan_login USERNAME` and `/credentials set konachan_api_key KEY`. The legacy hash can be set with `/credentials set konachan_password_hash HASH`. Keys and hashes are masked in credential listings.
 
 ### Wallpapers and birthdays
 
@@ -128,7 +130,7 @@ Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`
 
 `SOURCES` accepts a comma-separated mix of `danbooru`, `yandere`, `konachan`, `gelbooru`, and `wallhaven`. Danbooru is the default; the bot randomly chooses among enabled sources for each search. `WALLPAPER_SOURCES` optionally selects a separate source mix for scheduled wallpaper drops; blank follows `SOURCES`.
 
-Yande.re and Konachan use their Moebooru-compatible APIs. Gelbooru accepts `GELBOORU_USER_ID` and `GELBOORU_API_KEY` for authenticated requests. Wallhaven uses `WALLHAVEN_API_KEY` for API access and NSFW results. Per-source URLs can be set with `DANBOORU_URL`, `YANDERE_URL`, `KONACHAN_URL`, `GELBOORU_URL`, and `WALLHAVEN_URL`.
+Yande.re and Konachan use their Moebooru-compatible APIs. Konachan accepts `KONACHAN_LOGIN` and `KONACHAN_API_KEY` for authenticated requests, with `KONACHAN_PASSWORD_HASH` retained as a legacy fallback. Gelbooru accepts `GELBOORU_USER_ID` and `GELBOORU_API_KEY` for authenticated requests. Wallhaven uses `WALLHAVEN_API_KEY` for API access and NSFW results. Per-source URLs can be set with `DANBOORU_URL`, `YANDERE_URL`, `KONACHAN_URL`, `GELBOORU_URL`, and `WALLHAVEN_URL`.
 
 In the admin DM, `/sources` opens source controls. Use `/sources use danbooru,gelbooru` for ordinary posting sources and `/sources wp wallhaven,konachan` for wallpaper sources. A one-off command can select a source, for example `/post from gelbooru furina 3` or `/wallpaper pc from wallhaven`. Multi-tag spotlight queries use commas or plus signs as AND separators, with an optional count at the end: `/post from gelbooru tag_one, tag_two, tag_three 5`. Booru sources search with the first two tags and locally check any additional tags against each result’s tag list. Wallhaven uses its API’s `+tag` AND query syntax.
 
@@ -232,7 +234,7 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 - Only give `ADMIN_USER_ID` access to trusted people. Admins can publish, modify live configuration, and restore saved state.
 - Self-update is code execution by design. A configured SHA-256 pin verifies the exact script; leaving it blank skips that integrity check.
 - A Gist backup may contain bot history, configuration overrides, chat identifiers, and queue records. Keep the Gist private and protect its token.
-- Telegram and Danbooru API credentials are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
+- Telegram and source API credentials, including Konachan login and key/hash, are sent only to their configured endpoints; do not point API URL overrides at untrusted hosts.
 - Admin-managed source credentials are stored in `DATA_DIR/admin_credentials.json`, which is not included in backups. Telegram retains the `/credentials set ...` message in the admin chat; delete that message after setting a secret if you do not want it kept in chat history.
 
 ## Repository contents
