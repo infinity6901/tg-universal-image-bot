@@ -2484,17 +2484,41 @@ def weighted_sample(weights: Dict[str, float], k: int) -> List[str]:
     return picked
 
 
+def _characters_cache_key(cfg: Config) -> dict:
+    """Zero-network fingerprint for characters.json so cache hits never trigger live discovery."""
+    return {
+        "v": 5,
+        "bot_preset": cfg.bot_preset,
+        "min_posts": cfg.min_posts,
+        "discover_max_chars": cfg.discover_max_chars,
+        "series_tags": list(cfg.series_tags),
+        "only_chars": list(cfg.only_chars),
+        "alias_text": cfg.alias_text,
+        # These code-defined inputs affect Genshin groups but are not runtime config.
+        "builtin_names": list(GENSHIN_NAMES) if cfg.bot_preset == "genshin" else [],
+        "builtin_aliases": (
+            {name: list(tags) for name, tags in BUILTIN_ALIASES.items()}
+            if cfg.bot_preset == "genshin" else {}
+        ),
+        "focus_chars": sorted(
+            _norm_tag(str(it.get("value") or ""))
+            for it in cfg.focus_items
+            if it.get("kind") == "char" and str(it.get("value") or "").strip()
+        ),
+    }
+
+
 def get_characters(cfg: Config) -> Dict[str, dict]:
     """{label: {'tags': [...], 'gender': 'female'|'male'|'unknown'}}, validated live, cached 7 days."""
-    groups = build_groups(cfg)
     cache = cfg.data_dir / "characters.json"
-    key = {"v": 4, "min_posts": cfg.min_posts, "groups": groups}
+    key = _characters_cache_key(cfg)
     try:
         c = json.loads(cache.read_text(encoding="utf-8"))
         if c.get("key") == key and time.time() - c.get("ts", 0) < c.get("ttl", 7 * 86400) and c.get("chars"):
             return dict(c["chars"])
     except Exception:
         pass
+    groups = build_groups(cfg)
 
     counts: Dict[str, int] = {}
     all_tags = sorted({t for ts in groups.values() for t in ts})
@@ -6323,7 +6347,7 @@ def _update_char_cache_incremental(cfg: Config, label: str, tags: List[str], rem
         except Exception:
             pass
         chars[label] = {"tags": tags, "gender": gender}
-    key = {"v": 4, "min_posts": cfg.min_posts, "groups": build_groups(cfg)}
+    key = _characters_cache_key(cfg)
     try:
         cache.write_text(json.dumps({
             "ts": c.get("ts", time.time()), "key": key, "chars": chars,
