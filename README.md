@@ -130,7 +130,9 @@ Useful commands include `/start`, `/status`, `/help`, `/stats`, `/logs`, `/post`
 
 Yande.re and Konachan use their Moebooru-compatible APIs. Gelbooru accepts `GELBOORU_USER_ID` and `GELBOORU_API_KEY` for authenticated requests. Wallhaven uses `WALLHAVEN_API_KEY` for API access and NSFW results. Per-source URLs can be set with `DANBOORU_URL`, `YANDERE_URL`, `KONACHAN_URL`, `GELBOORU_URL`, and `WALLHAVEN_URL`.
 
-In the admin DM, `/sources` opens source controls. Use `/sources use danbooru,gelbooru` for ordinary posting sources and `/sources wp wallhaven,konachan` for wallpaper sources. A one-off command can select a source, for example `/post from gelbooru furina 3` or `/wallpaper pc from wallhaven`.
+In the admin DM, `/sources` opens source controls. Use `/sources use danbooru,gelbooru` for ordinary posting sources and `/sources wp wallhaven,konachan` for wallpaper sources. A one-off command can select a source, for example `/post from gelbooru furina 3` or `/wallpaper pc from wallhaven`. Multi-tag spotlight queries use commas or plus signs as AND separators, with an optional count at the end: `/post from gelbooru tag_one, tag_two, tag_three 5`. Booru sources search with the first two tags and locally check any additional tags against each result’s tag list. Wallhaven uses its API’s `+tag` AND query syntax.
+
+`/tag <query>` searches the active sources; `/tag gelbooru <query>` selects one source, and `/tag all <query>` searches every supported source. Category filters remain available, for example `/tag danbooru char firefly` or `/tag gelbooru series star rail`. Results show the source, category (when available), and post count (when provided by that API). Wallhaven has no tag-list API, so its lookup samples tags from a few matching wallpapers.
 
 `BIRTHDAYS=1` enables birthday spotlights for the configured roster. Defaults vary: birthdays default on for the Genshin preset or when `CUSTOM_BIRTHDAYS` is set, otherwise off. `CUSTOM_BIRTHDAYS` uses `name=MM-DD; another=MM-DD`. `BIRTHDAY_MESSAGE` supports `{name}` and `{date}`. `BIRTHDAY_IMAGES` controls spotlight size.
 
