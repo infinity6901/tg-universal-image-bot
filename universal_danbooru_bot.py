@@ -1742,20 +1742,7 @@ class ContentQueue:
         item_id = f"{source}_{kind}_{pid}"
         now = time.time()
         # Keep only the minimal fields needed to re-download & deliver after a restart
-        slim_post = {
-            "id": pid,
-            "md5": str(post.get("md5") or ""),
-            "file_ext": str(post.get("file_ext") or ""),
-            "file_size": int(post.get("file_size") or 0),
-            "file_url": str(post.get("file_url") or ""),
-            "large_file_url": str(post.get("large_file_url") or ""),
-            "image_width": int(post.get("image_width") or 0),
-            "image_height": int(post.get("image_height") or 0),
-            "rating": str(post.get("rating") or ""),
-            "score": int(post.get("score") or 0),
-            "tag_string_artist": str(post.get("tag_string_artist") or ""),
-            "tag_string_copyright": str(post.get("tag_string_copyright") or ""),
-        }
+        slim_post = slim_post_dict(post, source)
         record = {
             "id": item_id,
             "source": source,
@@ -2099,6 +2086,7 @@ class DeliveryEngine:
     def deliver_wallpaper_item(self, item: dict, tmp_root: Path) -> bool:
         """Deliver missing preview and/or document stages for a queued wallpaper item."""
         post = item["post"]
+        post.setdefault("_source", str(item.get("source") or "danbooru"))
         wp_kind = str(item.get("wp_kind") or self.cfg.wp_type)
         mode = str(item.get("mode") or self.cfg.wp_send)
         need_preview = (mode == "both") and not bool((item.get("delivery") or {}).get("preview"))
@@ -2163,6 +2151,7 @@ class DeliveryEngine:
     def deliver_post_item(self, item: dict, tmp_root: Path, picked: Optional[Picked] = None, headline: str = "") -> dict:
         """Deliver a queued normal or approved post with structured per-item outcome & stage tracking (R5-02, R5-04)."""
         post = item["post"]
+        post.setdefault("_source", str(item.get("source") or "danbooru"))
         mode = str(item.get("mode") or self.cfg.send_as or "photo")
         kind = "photo" if mode == "photo" else "document"
         if bool((item.get("delivery") or {}).get("document")):
@@ -2812,13 +2801,86 @@ def _http_get_json(url: str, headers: Dict[str, str], retries: int = 2):
     raise RuntimeError(f"HTTP JSON request failed ({url.split('?', 1)[0]}): {last}")
 
 
+# Post IDs are only unique per booru. Non-Danbooru posts get a source-scoped numeric ID so that history,
+# `claimed` sets, temp file names and queue IDs never collide; the real ID stays in "_raw_id".
+_SOURCE_ID_OFFSET = {"yandere": 2 * 10 ** 12, "konachan": 3 * 10 ** 12, "gelbooru": 4 * 10 ** 12}
+
+
+def _scoped_post_id(source: str, raw_id: int) -> int:
+    return _SOURCE_ID_OFFSET.get(source, 0) + int(raw_id)
+
+
+def shown_post_id(post: dict) -> str:
+    """The ID people know from the booru's own site (for logs and admin messages)."""
+    return str(post.get("_raw_id") or post.get("id") or "")
+
+
+def _alnum(tag: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", tag.lower())
+
+
+def copyright_matches(copyrights: Iterable[str], series: Iterable[str]) -> bool:
+    """True if any copyright tag equals a series tag, ignoring punctuation (honkai:_star_rail ~ honkai_star_rail)."""
+    have = {_alnum(c) for c in copyrights if c}
+    return any(_alnum(sr) in have for sr in series if sr)
+
+
+def _real_copyrights(cfg: Config, tag_string: str) -> str:
+    """Moebooru/Gelbooru have no tag categories: report only the configured series tags the post really carries."""
+    tokens = {_alnum(t): t for t in str(tag_string or "").lower().split()}
+    return " ".join(t for t in (_norm_tag(x) for x in cfg.series_tags) if _alnum(t) in tokens)
+
+
+def post_url_for(cfg: Config, post: dict) -> str:
+    """Link to the post on the site it came from (queued/approved records may lack _post_url)."""
+    url = str(post.get("_post_url") or "")
+    if url:
+        return url
+    raw = shown_post_id(post)
+    src = str(post.get("_source") or "danbooru")
+    if src == "yandere":
+        return f"{cfg.yandere_url}/post/show/{raw}"
+    if src == "konachan":
+        return f"{cfg.konachan_url}/post/show/{raw}"
+    if src == "gelbooru":
+        return f"{cfg.gelbooru_url}/index.php?page=post&s=view&id={raw}"
+    if src == "wallhaven":
+        return f"{cfg.wallhaven_url}/w/{raw}"
+    return f"{cfg.danbooru}/posts/{raw}"
+
+
+def slim_post_dict(post: dict, source: str = "") -> dict:
+    """The minimal post fields needed to re-download, deliver and credit a post after a restart."""
+    out = {
+        "id": int(post.get("id") or 0),
+        "md5": str(post.get("md5") or ""),
+        "file_ext": str(post.get("file_ext") or ""),
+        "file_size": int(post.get("file_size") or 0),
+        "file_url": str(post.get("file_url") or ""),
+        "large_file_url": str(post.get("large_file_url") or ""),
+        "image_width": int(post.get("image_width") or 0),
+        "image_height": int(post.get("image_height") or 0),
+        "rating": str(post.get("rating") or ""),
+        "score": int(post.get("score") or 0),
+        "tag_string_artist": str(post.get("tag_string_artist") or ""),
+        "tag_string_copyright": str(post.get("tag_string_copyright") or ""),
+    }
+    src = str(post.get("_source") or source or "")
+    if src:
+        out["_source"] = src
+    for k in ("_post_url", "_raw_id"):
+        if post.get(k):
+            out[k] = str(post[k])
+    return out
+
+
 def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str = "") -> List[dict]:
     """Fetch random posts from Yande.re or Konachan (/post.json) and normalize to Danbooru shape."""
     base = cfg.yandere_url if source == "yandere" else cfg.konachan_url
     tags_parts = [char_tag.strip()] if char_tag.strip() else []
     if narrow and not narrow.startswith("rating:"):
         tags_parts.append(narrow)
-    elif cfg.ratings and len(cfg.ratings) == 1:
+    if cfg.ratings and len(cfg.ratings) == 1:               # independent: these sites allow several tags
         r_map = {"g": "s", "s": "q", "q": "q", "e": "e"}
         tags_parts.append(f"rating:{r_map.get(cfg.ratings[0], 's')}")
     tags_parts.append("order:random")
@@ -2835,7 +2897,8 @@ def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str =
         furl = str(r.get("file_url") or "")
         ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or str(r.get("file_ext") or "jpg")
         out.append({
-            "id": int(r["id"]),
+            "id": _scoped_post_id(source, int(r["id"])),
+            "_raw_id": str(int(r["id"])),
             "md5": str(r.get("md5") or ""),
             "file_ext": ext,
             "file_size": int(r.get("file_size") or 0),
@@ -2846,8 +2909,8 @@ def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str =
             "rating": r_norm.get(str(r.get("rating") or "s").lower(), "g"),
             "score": int(r.get("score") or 0),
             "tag_string": str(r.get("tags") or ""),
-            "tag_string_character": char_tag.split()[0] if char_tag else "",
-            "tag_string_copyright": " ".join(cfg.series_tags) if cfg.series_tags else "",
+            "tag_string_character": "",                       # no tag categories here; never guess from the query
+            "tag_string_copyright": _real_copyrights(cfg, r.get("tags")),
             "tag_string_artist": str(r.get("author") or ""),
             "is_deleted": str(r.get("status") or "") == "deleted",
             "is_banned": False,
@@ -2863,7 +2926,7 @@ def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[
     tags_parts = [char_tag.strip()] if char_tag.strip() else []
     if narrow and not narrow.startswith("rating:"):
         tags_parts.append(narrow)
-    elif cfg.ratings and len(cfg.ratings) == 1:
+    if cfg.ratings and len(cfg.ratings) == 1:
         r_map = {"g": "general", "s": "sensitive", "q": "questionable", "e": "explicit"}
         tags_parts.append(f"rating:{r_map.get(cfg.ratings[0], 'general')}")
     tags_parts.append("sort:random")
@@ -2887,7 +2950,8 @@ def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[
         furl = str(r.get("file_url") or "")
         ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or "jpg"
         out.append({
-            "id": int(r["id"]),
+            "id": _scoped_post_id("gelbooru", int(r["id"])),
+            "_raw_id": str(int(r["id"])),
             "md5": str(r.get("md5") or ""),
             "file_ext": ext,
             "file_size": 0,
@@ -2898,8 +2962,8 @@ def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[
             "rating": r_norm.get(str(r.get("rating") or "general").lower(), "g"),
             "score": int(r.get("score") or 0),
             "tag_string": str(r.get("tags") or ""),
-            "tag_string_character": char_tag.split()[0] if char_tag else "",
-            "tag_string_copyright": " ".join(cfg.series_tags) if cfg.series_tags else "",
+            "tag_string_character": "",
+            "tag_string_copyright": _real_copyrights(cfg, r.get("tags")),
             "tag_string_artist": "",
             "is_deleted": False,
             "is_banned": False,
@@ -2924,7 +2988,7 @@ def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> Li
     p_sketchy = "1" if ("s" in r_set or "q" in r_set) else "0"
     p_nsfw = "1" if ("e" in r_set and cfg.wallhaven_api_key) else "0"
     if p_sfw == "0" and p_sketchy == "0" and p_nsfw == "0":
-        p_sfw = "1"
+        return []                 # e.g. RATING=e without a Wallhaven API key: nothing we could accept
     params: Dict[str, str] = {
         "q": clean_q,
         "categories": "111",
@@ -2966,8 +3030,8 @@ def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> Li
             "rating": pur_map.get(str(r.get("purity") or "sfw").lower(), "g"),
             "score": int(r.get("favorites") or 0),
             "tag_string": "",
-            "tag_string_character": query_tag.split()[0] if query_tag else "",
-            "tag_string_copyright": " ".join(cfg.series_tags) if cfg.series_tags else "",
+            "tag_string_character": "",
+            "tag_string_copyright": "",
             "tag_string_artist": "",
             "is_deleted": False,
             "is_banned": False,
@@ -3102,7 +3166,8 @@ def series_enforced(cfg: Config) -> bool:
 def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict,
                        own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                        state: Optional[State] = None, series_check: bool = False,
-                       batch_gender: str = "", used_tags: Optional[Set[str]] = None) -> bool:
+                       batch_gender: str = "", used_tags: Optional[Set[str]] = None,
+                       required_series: Optional[List[str]] = None) -> bool:
     pid = int(post.get("id") or 0)
     md5 = str(post.get("md5") or "").strip().lower()
     if not pid or pid in claimed or hist.seen(pid, md5):
@@ -3125,9 +3190,9 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         if artists & excl_artists:
             return False
     tags = set(str(post.get("tag_string") or "").lower().split())
-    if series_check and series_enforced(cfg) and str(post.get("_source") or "danbooru") != "wallhaven":
-        copyrights = set(str(post.get("tag_string_copyright") or "").lower().split())
-        if not copyrights & set(cfg.series_tags):
+    if str(post.get("_source") or "danbooru") != "wallhaven":
+        need_series = list(required_series or []) or (list(cfg.series_tags) if series_check and series_enforced(cfg) else [])
+        if need_series and not copyright_matches(str(post.get("tag_string_copyright") or "").lower().split(), need_series):
             return False                                  # a character from another franchise
     is_wallhaven = str(post.get("_source") or "") == "wallhaven"
     if batch_gender in ("female", "male") and not is_wallhaven:
@@ -3259,7 +3324,7 @@ def _char_hashtags(char_tag: str) -> List[str]:
 def series_hashtag(char_tag: str) -> str:
     """'reze_(chainsaw_man)' -> '#chainsaw_man'; tags without a '(series)' suffix give ''."""
     m = re.search(r"_\(([^()]+)\)$", char_tag)
-    name = re.sub(r"\W+", "_", m.group(1)).strip("_").lower() if m else ""
+    name = re.sub(r"[\W_]+", "_", m.group(1)).strip("_").lower() if m else ""
     return "#" + name if name else ""
 
 
@@ -3270,7 +3335,7 @@ def item_series_hashtag(it: "Picked", cfg: Optional[Config] = None) -> str:
         return tag
     copyrights = str(it.post.get("tag_string_copyright") or "").split()
     if copyrights:
-        return "#" + re.sub(r"\W+", "_", copyrights[0]).strip("_").lower()
+        return "#" + re.sub(r"[\W_]+", "_", copyrights[0]).strip("_").lower()
     if cfg is not None and cfg.bot_preset == "genshin" and it.char_tag.lower() in GENSHIN_LOWER:
         return "#genshin_impact"
     return ""
@@ -3291,7 +3356,7 @@ def artist_credit(cfg: Config, items: List["Picked"]) -> str:
             continue
         seen.add(name.lower())
         label = html.escape(name.replace("_", " "))
-        raw_url = str(it.post.get("_post_url") or "") or f"{cfg.danbooru}/posts/{int(it.post.get('id') or 0)}"
+        raw_url = post_url_for(cfg, it.post)
         url = html.escape(raw_url, quote=True)
         links.append(f'<a href="{url}">{label}</a>')
     return ("🎨 " + " · ".join(links)) if links else ""
@@ -3362,10 +3427,10 @@ def send_batch(cfg: Config, hist: History, items: List[Picked], prefix: str = ""
                 sent += 1
             except TelegramError as exc:
                 if _is_permanent_media_error(exc):
-                    log(f"[WARN] post {it.pid} rejected as invalid media ({exc.desc}); won't retry it")
+                    log(f"[WARN] post {shown_post_id(it.post)} rejected as invalid media ({exc.desc}); won't retry it")
                     hist.add(it.pid, it.md5)
                 else:
-                    log(f"[WARN] post {it.pid} not sent ({exc.desc}); keeping eligible for retry")
+                    log(f"[WARN] post {shown_post_id(it.post)} not sent ({exc.desc}); keeping eligible for retry")
     return sent
 
 
@@ -3393,11 +3458,13 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                recent_artists: Optional[Set[str]] = None,
                state: Optional[State] = None, series_check: bool = False,
-               batch_gender: str = "", used_tags: Optional[Set[str]] = None) -> Optional[Picked]:
+               batch_gender: str = "", used_tags: Optional[Set[str]] = None,
+               required_series: Optional[List[str]] = None) -> Optional[Picked]:
     pref_artists = pfilters.get("preferred_artists") if pfilters else None
     for post in order_posts(cfg, posts, recent_artists=recent_artists, preferred_artists=pref_artists):
         if not post_is_acceptable(cfg, hist, claimed, post, own_tags, pfilters=pfilters, state=state,
-                                  series_check=series_check, batch_gender=batch_gender, used_tags=used_tags):
+                                  series_check=series_check, batch_gender=batch_gender, used_tags=used_tags,
+                                  required_series=required_series):
             continue
         variant = choose_variant(cfg, post, pfilters=pfilters)
         if not variant:
@@ -3407,14 +3474,14 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
         try:
             download_file(cfg, url, dest, cfg.max_bytes)
         except TooBig as exc:
-            log(f"[SKIP] post {post['id']} too large ({exc})")
+            log(f"[SKIP] post {shown_post_id(post)} too large ({exc})")
             continue
         except Exception as exc:
-            log(f"[WARN] post {post['id']}: {exc}")
+            log(f"[WARN] post {shown_post_id(post)}: {exc}")
             continue
         claimed.add(int(post["id"]))
         source = str(post.get("_source") or "danbooru")
-        log(f"[PICK] {label} -> post {post['id']} via {source} ({dest.stat().st_size // 1024} KB)")
+        log(f"[PICK] {label} -> post {shown_post_id(post)} via {source} ({dest.stat().st_size // 1024} KB)")
         return Picked(post, label, dest, ext, tag)
     return None
 
@@ -3426,6 +3493,7 @@ def _pick_from_active_sources(
     recent_artists: Optional[Set[str]] = None, state: Optional[State] = None,
     series_check: bool = False, batch_gender: str = "",
     used_tags: Optional[Set[str]] = None, narrow: str = "",
+    required_series: Optional[List[str]] = None,
 ) -> Optional[Picked]:
     """Try each active source until one yields a downloadable post that passes local filters."""
     order = _source_fallback_order(sources) or ["danbooru"]
@@ -3442,6 +3510,7 @@ def _pick_from_active_sources(
             cfg, hist, claimed, posts, tmp_root, label, tag, own_tags,
             pfilters=pfilters, recent_artists=recent_artists, state=state,
             series_check=series_check, batch_gender=batch_gender, used_tags=used_tags,
+            required_series=required_series,
         )
         if item:
             return item
@@ -3497,6 +3566,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     cfg, hist, claimed, tmp_root, lbl, ctag, qtag, active_sources,
                     pfilters=pfilters, recent_artists=recent_artists, state=state,
                     batch_gender=gender, narrow=g_narrow,
+                    required_series=[ctag] if ikind == "series" else None,
                 )
                 if item:
                     if ikind in ("series", "tags"):
@@ -3552,7 +3622,8 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     if len(picked) >= cfg.count:
                         break
                     if len(picked) == before:
-                        log(f"[INFO] source {source} had no acceptable post for '{qtag}'; trying another source")
+                        log(f"[INFO] source {source} had no acceptable post for '{qtag}'"
+                            + ("; trying another source" if source_index + 1 < len(source_order) else ""))
                     if source_index + 1 < len(source_order):
                         time.sleep(0.5)
                 time.sleep(1)
@@ -3750,13 +3821,13 @@ def _wallpaper_preview(cfg: Config, post: dict, orig_url: str, orig_path: Path,
             download_file(cfg, large, dest, limit)
             return dest
         except Exception as exc:
-            log(f"[SKIP] wallpaper post {post['id']}: preview failed ({exc})")
+            log(f"[SKIP] wallpaper post {shown_post_id(post)}: preview failed ({exc})")
             return None
     w, h = int(post.get("image_width") or 0), int(post.get("image_height") or 0)
     if orig_path.suffix.lstrip(".").lower() in ("jpg", "jpeg", "png") \
             and orig_path.stat().st_size <= limit and w + h <= 10000:   # a small original is its own preview
         return orig_path
-    log(f"[SKIP] wallpaper post {post['id']}: no usable preview")
+    log(f"[SKIP] wallpaper post {shown_post_id(post)}: no usable preview")
     return None
 
 
@@ -3878,8 +3949,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
             tags = list(chars[label]["tags"])
             tag = random.choice(tags)
             tries += 1
-            ordered_sources = list(dict.fromkeys(wp_srcs)) or ["danbooru"]
-            random.shuffle(ordered_sources)
+            ordered_sources = _source_fallback_order(wp_srcs) or ["danbooru"]
             for source_index, wp_source in enumerate(ordered_sources):
                 try:
                     posts = fetch_source_posts(cfg, wp_source, tag, wp_kind=kind)
@@ -3901,7 +3971,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                     try:
                         download_file(cfg, url, dest, cfg.wp_max_bytes)
                     except Exception as exc:
-                        log(f"[SKIP] wallpaper post {post['id']}: {exc}")
+                        log(f"[SKIP] wallpaper post {shown_post_id(post)}: {exc}")
                         continue
                     preview: Optional[Path] = None
                     if cfg.wp_send == "both":
@@ -3911,7 +3981,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                             continue
                     claimed.add(int(post["id"]))
                     used.add(label)
-                    log(f"[WALLPAPER] {label} -> post {post['id']} via {wp_source} ({dest.stat().st_size // 1024} KB)")
+                    log(f"[WALLPAPER] {label} -> post {shown_post_id(post)} via {wp_source} ({dest.stat().st_size // 1024} KB)")
                     item = Picked(post, label, dest, ext, tag)
                     reattribute_mascot(cfg, item)
                     item.preview_path = preview
@@ -3920,7 +3990,8 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                     break
                 if found:
                     break
-                log(f"[INFO] wallpaper source {wp_source} had no acceptable post for '{tag}'; trying another source")
+                log(f"[INFO] wallpaper source {wp_source} had no acceptable post for '{tag}'"
+                    + ("; trying another source" if source_index + 1 < len(ordered_sources) else ""))
                 if source_index + 1 < len(ordered_sources):
                     time.sleep(0.5)
             time.sleep(1)
@@ -4043,7 +4114,8 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                     if len(picked) >= seg_target:
                         break
                     if len(picked) == before:
-                        log(f"[INFO] source {source} had no acceptable post for '{source_tag}'; trying another source")
+                        log(f"[INFO] source {source} had no acceptable post for '{source_tag}'"
+                            + ("; trying another source" if source_index + 1 < len(source_order) else ""))
                     if source_index + 1 < len(source_order):
                         time.sleep(0.5)
                 time.sleep(1)
@@ -6600,20 +6672,7 @@ def _send_approval_previews(cfg: Config, state: State, picked: List[Picked], slo
 
         aid = uuid.uuid4().hex[:8]
         rec = {
-            "post": {
-                "id": it.pid,
-                "md5": it.md5,
-                "file_ext": it.ext,
-                "file_size": int(it.post.get("file_size") or 0),
-                "file_url": str(it.post.get("file_url") or ""),
-                "large_file_url": str(it.post.get("large_file_url") or ""),
-                "image_width": int(it.post.get("image_width") or 0),
-                "image_height": int(it.post.get("image_height") or 0),
-                "rating": str(it.post.get("rating") or ""),
-                "score": int(it.post.get("score") or 0),
-                "tag_string_artist": str(it.post.get("tag_string_artist") or ""),
-                "tag_string_copyright": str(it.post.get("tag_string_copyright") or ""),
-            },
+            "post": slim_post_dict(it.post),
             "char_tag": it.tag,
             "label": it.char_tag,
             "slot_time": slot_time,
@@ -6633,7 +6692,7 @@ def _send_approval_previews(cfg: Config, state: State, picked: List[Picked], slo
         h = int(it.post.get("image_height") or 0)
         cap = (
             f"🧐 <b>Pending Approval</b> · <b>{html.escape(it.char_tag)}</b>\n"
-            f"Post <code>{it.pid}</code> · Score <b>{it.post.get('score', 0)}</b> · {w}×{h}\n"
+            f"Post <code>{html.escape(shown_post_id(it.post))}</code> · Score <b>{it.post.get('score', 0)}</b> · {w}×{h}\n"
             f"Artist: <code>{html.escape(art_txt)}</code>"
         )
         kb = {
@@ -6654,12 +6713,12 @@ def _send_approval_previews(cfg: Config, state: State, picked: List[Picked], slo
                 sent += 1
                 break
             except TelegramError as exc:
-                log(f"[WARN] approval preview failed for {it.pid}: {exc}")
+                log(f"[WARN] approval preview failed for {shown_post_id(it.post)}: {exc}")
                 if exc.ambiguous:
                     ambiguous_err = True
                     break
             except Exception as exc:
-                log(f"[WARN] approval preview failed for {it.pid}: {exc}")
+                log(f"[WARN] approval preview failed for {shown_post_id(it.post)}: {exc}")
         if delivered_mid:
             def _set_mid(d: Dict[str, object], _aid: str = aid, _mid: int = delivered_mid) -> None:
                 aps = dict(d.get("approvals") or {})
@@ -7122,8 +7181,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                 p_obj = r.get("post") or {}
                                 pid = int(p_obj.get("id") or 0)
                                 q_item = {
-                                    "id": f"danbooru_approved_post_{pid}",
-                                    "source": "danbooru",
+                                    "id": f"{str(p_obj.get('_source') or 'danbooru')}_approved_post_{pid}",
+                                    "source": str(p_obj.get("_source") or "danbooru"),
                                     "kind": "approved_post",
                                     "wp_kind": "",
                                     "mode": cfg.send_as,
@@ -7157,7 +7216,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             toast = "❌ Rejected"
                             if msg_id:
                                 try:
-                                    tg_call(cfg, "editMessageCaption", {"chat_id": chat_id, "message_id": str(msg_id), "caption": f"❌ Rejected post <code>{p_obj.get('id')}</code>.", "parse_mode": "HTML"})
+                                    tg_call(cfg, "editMessageCaption", {"chat_id": chat_id, "message_id": str(msg_id), "caption": f"❌ Rejected post <code>{html.escape(shown_post_id(p_obj))}</code>.", "parse_mode": "HTML"})
                                 except Exception:
                                     pass
                         else:
@@ -7167,7 +7226,7 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             if msg_id:
                                 p_obj = ap_rec.get("post") or {}
                                 try:
-                                    tg_call(cfg, "editMessageCaption", {"chat_id": chat_id, "message_id": str(msg_id), "caption": f"✅ Approved post <code>{p_obj.get('id')}</code> — queued for delivery...", "parse_mode": "HTML"})
+                                    tg_call(cfg, "editMessageCaption", {"chat_id": chat_id, "message_id": str(msg_id), "caption": f"✅ Approved post <code>{html.escape(shown_post_id(p_obj))}</code> — queued for delivery...", "parse_mode": "HTML"})
                                 except Exception:
                                     pass
                     elif data.startswith("g:"):
@@ -7655,8 +7714,8 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                 pid = int(p_obj.get("id") or 0)
                                 _default_state_sections(d)
                                 q_item = {
-                                    "id": f"danbooru_approved_post_{pid}",
-                                    "source": "danbooru",
+                                    "id": f"{str(p_obj.get('_source') or 'danbooru')}_approved_post_{pid}",
+                                    "source": str(p_obj.get("_source") or "danbooru"),
                                     "kind": "approved_post",
                                     "wp_kind": "",
                                     "mode": cfg.send_as,
@@ -8046,7 +8105,6 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                         if cfg.bot_preset == "genshin":
                             table.update(BIRTHDAYS)
                         table.update(cfg.custom_birthdays)
-                        today_md = time.strftime("%m-%d", lt)
                         upcoming: List[Tuple[int, str, str]] = []
                         for offset_d in range(15):
                             t_lt = time.localtime(time.time() + offset_d * 86400)
@@ -8418,7 +8476,9 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                             use_series_check = bool(label)
                             raw_g = str(chars[label].get("gender") or "").lower() if label else ""
                             batch_gender = raw_g if raw_g in ("female", "male") else ""
-                        posts = []
+                        posts: List[dict] = []
+                        ok_posts: List[dict] = []
+                        seen_md5: Set[str] = set()
                         for d_src in d_srcs:
                             source_qtag = (
                                 ",".join(query_tags if d_src == "wallhaven" else query_tags[:2])
@@ -8435,17 +8495,22 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                                     p for p in source_posts
                                     if extra <= {t.lower() for t in str(p.get("tag_string") or "").split()}
                                 ]
+                            source_posts = [p for p in source_posts
+                                            if not (p.get("md5") and str(p["md5"]).lower() in seen_md5)]
+                            seen_md5.update(str(p["md5"]).lower() for p in source_posts if p.get("md5"))
                             posts.extend(source_posts)
-                        ordered_posts = order_posts(cfg, posts, preferred_artists=seg_pfilters.get("preferred_artists"))
-                        ok_posts = [
-                            p for p in ordered_posts
-                            if post_is_acceptable(
-                                cfg, hist, set(), p, own_tags, pfilters=seg_pfilters, state=state,
-                                series_check=use_series_check, batch_gender=batch_gender,
-                            ) and choose_variant(cfg, p, pfilters=seg_pfilters)
-                        ]
+                            ordered_posts = order_posts(cfg, source_posts, preferred_artists=seg_pfilters.get("preferred_artists"))
+                            ok_posts.extend(
+                                p for p in ordered_posts
+                                if post_is_acceptable(
+                                    cfg, hist, set(), p, own_tags, pfilters=seg_pfilters, state=state,
+                                    series_check=use_series_check, batch_gender=batch_gender,
+                                ) and choose_variant(cfg, p, pfilters=seg_pfilters)
+                            )
+                            if ok_posts:
+                                break                          # like a real run: stop at the first source that has something
                         lines_d = [
-                            f"• <code>{p.get('_raw_id') or p['id']}</code> [{html.escape(str(p.get('_source') or d_src))}] · rating <b>{p.get('rating')}</b> · score <b>{p.get('score')}</b> · {p.get('image_width')}×{p.get('image_height')}"
+                            f"• <code>{html.escape(shown_post_id(p))}</code> [{html.escape(str(p.get('_source') or 'danbooru'))}] · rating <b>{p.get('rating')}</b> · score <b>{p.get('score')}</b> · {p.get('image_width')}×{p.get('image_height')}"
                             for p in ok_posts[:want]
                         ]
                         qtag_disp = ", ".join(query_tags) if query_tags else qtag
