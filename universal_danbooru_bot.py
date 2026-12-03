@@ -104,6 +104,8 @@ Setup
      BACKUP_INTERVAL_HOURS=12     # how often --loop auto-pushes a backup to the Gist (0 = manual /backup only)
      BACKUP_CHAT_ID=              # optional Telegram chat/channel ID for /backup .zip files (default: admin DM)
      DANBOORU_LOGIN= / DANBOORU_API_KEY=    # optional, only if Danbooru rate-limits/blocks you
+     KONACHAN_LOGIN= / KONACHAN_API_KEY=    # optional Konachan profile key; preferred authentication
+     KONACHAN_PASSWORD_HASH=                # legacy Moebooru fallback (never plaintext password)
      DATA_DIR=./data              # put this on a persistent volume if your host has one
      PORT=                        # if set, serves a tiny "ok" page (hosts that need an open
                                   # port / uptime pingers). Hosts that inject PORT work as-is.
@@ -664,6 +666,10 @@ _ADMIN_CREDENTIAL_ATTRIBUTES = {
     "gelbooru_user_id": "gelbooru_user_id",
     "gelbooru_api_key": "gelbooru_api_key",
     "gelbooru_url": "gelbooru_url",
+    "konachan_login": "konachan_login",
+    "konachan_api_key": "konachan_api_key",
+    "konachan_password_hash": "konachan_password_hash",
+    "konachan_url": "konachan_url",
     "wallhaven_api_key": "wallhaven_api_key",
     "wallhaven_url": "wallhaven_url",
 }
@@ -674,6 +680,10 @@ _ADMIN_CREDENTIAL_ENV = {
     "gelbooru_user_id": "GELBOORU_USER_ID",
     "gelbooru_api_key": "GELBOORU_API_KEY",
     "gelbooru_url": "GELBOORU_URL",
+    "konachan_login": "KONACHAN_LOGIN",
+    "konachan_api_key": "KONACHAN_API_KEY",
+    "konachan_password_hash": "KONACHAN_PASSWORD_HASH",
+    "konachan_url": "KONACHAN_URL",
     "wallhaven_api_key": "WALLHAVEN_API_KEY",
     "wallhaven_url": "WALLHAVEN_URL",
 }
@@ -690,6 +700,7 @@ def _save_admin_credential(cfg: "Config", key: str, value: Optional[str]) -> str
         default = {
             "danbooru_url": "https://danbooru.donmai.us",
             "gelbooru_url": "https://gelbooru.com",
+            "konachan_url": "https://konachan.com",
             "wallhaven_url": "https://wallhaven.cc",
         }.get(key, "")
         setattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], (os.environ.get(env_name) or default).strip())
@@ -863,6 +874,9 @@ class Config:
         self.danbooru = (e("DANBOORU_URL") or "https://danbooru.donmai.us").rstrip("/")
         self.yandere_url = (e("YANDERE_URL") or "https://yande.re").rstrip("/")
         self.konachan_url = (e("KONACHAN_URL") or "https://konachan.com").rstrip("/")
+        self.konachan_login = (e("KONACHAN_LOGIN") or "").strip()
+        self.konachan_api_key = (e("KONACHAN_API_KEY") or "").strip()
+        self.konachan_password_hash = (e("KONACHAN_PASSWORD_HASH") or "").strip()
         self.gelbooru_url = (e("GELBOORU_URL") or "https://gelbooru.com").rstrip("/")
         self.wallhaven_url = (e("WALLHAVEN_URL") or "https://wallhaven.cc").rstrip("/")
         self.gelbooru_user_id = (e("GELBOORU_USER_ID") or "").strip()
@@ -2887,12 +2901,23 @@ def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str =
     tags_parts = [char_tag.strip()] if char_tag.strip() else []
     if narrow and not narrow.startswith("rating:"):
         tags_parts.append(narrow)
-    if cfg.ratings and len(cfg.ratings) == 1:               # independent: these sites allow several tags
-        r_map = {"g": "s", "s": "q", "q": "q", "e": "e"}
-        tags_parts.append(f"rating:{r_map.get(cfg.ratings[0], 's')}")
+    if cfg.ratings:
+        r_map = {"g": "s", "q": "q", "e": "e"}  # source has safe/questionable/explicit; no Danbooru sensitive tier
+        mapped = list(dict.fromkeys(r_map[r] for r in cfg.ratings if r in r_map))
+        if not mapped:
+            return []  # RATING=s alone has no equivalent; don't broaden it to questionable
+        if len(mapped) == 1:
+            tags_parts.append(f"rating:{mapped[0]}")
     tags_parts.append("order:random")
     q = " ".join(p for p in tags_parts if p)
-    url = f"{base}/post.json?{urllib.parse.urlencode({'tags': q, 'limit': '40'})}"
+    params = {"tags": q, "limit": "40"}
+    if source == "konachan" and cfg.konachan_login:
+        params["login"] = cfg.konachan_login
+        if cfg.konachan_api_key:
+            params["api_key"] = cfg.konachan_api_key
+        elif cfg.konachan_password_hash:
+            params["password_hash"] = cfg.konachan_password_hash
+    url = f"{base}/post.json?{urllib.parse.urlencode(params)}"
     rows = _http_get_json(url, {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
     if not isinstance(rows, list):
         return []
@@ -5008,7 +5033,7 @@ ADMIN_MENU_COMMANDS = [
     {"command": "pause", "description": "Pause scheduled posting"},
     {"command": "resume", "description": "Resume scheduled posting"},
     {"command": "set", "description": "Live override any setting: /set <key> <value>"},
-    {"command": "credentials", "description": "Manage Danbooru, Gelbooru, and Wallhaven API settings"},
+    {"command": "credentials", "description": "Manage booru API credentials and source URLs"},
     {"command": "unset", "description": "Revert one setting to .env: /unset <key>"},
     {"command": "config", "description": "Interactive config browser & live overrides"},
     {"command": "resetconfig", "description": "Clear live overrides back to .env"},
@@ -6230,6 +6255,12 @@ def _search_source_tags(cfg: Config, source: str, query: str, category: str = ""
     if source in ("yandere", "konachan"):
         base = cfg.yandere_url if source == "yandere" else cfg.konachan_url
         params = {"name_pattern": f"*{_norm_tag(query)}*", "limit": str(limit), "order": "count"}
+        if source == "konachan" and cfg.konachan_login:
+            params["login"] = cfg.konachan_login
+            if cfg.konachan_api_key:
+                params["api_key"] = cfg.konachan_api_key
+            elif cfg.konachan_password_hash:
+                params["password_hash"] = cfg.konachan_password_hash
         rows = _http_get_json(f"{base}/tag.json?{urllib.parse.urlencode(params)}",
                               {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
         out = []
@@ -7825,19 +7856,22 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             "danbooru_login": "Danbooru login", "danbooru_api_key": "Danbooru API key",
                             "danbooru_url": "Danbooru URL", "gelbooru_user_id": "Gelbooru user ID",
                             "gelbooru_api_key": "Gelbooru API key", "gelbooru_url": "Gelbooru URL",
+                            "konachan_login": "Konachan login", "konachan_api_key": "Konachan API key",
+                            "konachan_password_hash": "Konachan password hash", "konachan_url": "Konachan URL",
                             "wallhaven_api_key": "Wallhaven API key", "wallhaven_url": "Wallhaven URL",
                         }
                         rows = ["🔐 <b>Source API settings</b>"]
                         for key, label in labels.items():
                             value = getattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], "")
                             configured = bool(value)
-                            shown = ("••••" + value[-4:] if configured and "key" in key else ("set" if configured else "not set"))
+                            shown = ("••••" + value[-4:] if configured and ("key" in key or "password_hash" in key) else ("set" if configured else "not set"))
                             rows.append(f"• {label}: <code>{html.escape(shown)}</code>")
                         rows.extend([
                             "", "Set: <code>/credentials set gelbooru_user_id 12345</code>",
                             "Set key: <code>/credentials set gelbooru_api_key YOUR_KEY</code>",
+                            "Konachan: <code>/credentials set konachan_login USERNAME</code> and <code>/credentials set konachan_api_key KEY</code> (legacy hash also supported)",
                             "Clear: <code>/credentials clear gelbooru_api_key</code>",
-                            "Supported: <code>danbooru_login</code>, <code>danbooru_api_key</code>, <code>danbooru_url</code>, <code>gelbooru_user_id</code>, <code>gelbooru_api_key</code>, <code>gelbooru_url</code>, <code>wallhaven_api_key</code>, <code>wallhaven_url</code>.",
+                            "Supported: <code>danbooru_login</code>, <code>danbooru_api_key</code>, <code>danbooru_url</code>, <code>gelbooru_user_id</code>, <code>gelbooru_api_key</code>, <code>gelbooru_url</code>, <code>konachan_login</code>, <code>konachan_api_key</code>, <code>konachan_password_hash</code>, <code>konachan_url</code>, <code>wallhaven_api_key</code>, <code>wallhaven_url</code>.",
                             "Credentials are stored locally in <code>data/admin_credentials.json</code> and excluded from bot backups.",
                         ])
                         _send_admin_msg(cfg, chat_id, "\n".join(rows))
