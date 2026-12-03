@@ -11,14 +11,13 @@ Configure any anime, game, series, character list, or tag theme via .env:
   CUSTOM_BIRTHDAYS=firefly=07-02; ...       (optional custom character birthdays)
   DISCOVER_MAX_CHARS=80                     (max auto-discovered characters per series)
 
-Built on the audited Revision 7 architecture (100% Python 3.8+ stdlib, single file, no database).
+Built on the audited Revision 7 architecture (Python 3.8+ standard library, no pip dependencies).
 
 Built for tiny free hosts:
   * Python 3.8+ standard library only (no pip install, no Pillow, no tqdm).
   * Downloads and uploads are streamed in 64 KB chunks, so RAM use stays small.
-  * Disk use is a few MB at most: temp files are removed right after sending (and any
-    leftovers from a crashed run are wiped at the next start). The only thing kept is
-    data/history.json (~15 bytes per image) and a small data/characters.json cache.
+  * Media temp files are removed after sending. Runtime state is kept under DATA_DIR;
+    optional reverse-image lookup uses a local SQLite cache.
 
 Setup
 -----
@@ -111,13 +110,13 @@ Setup
 
 Run
 ---
-  python danbooru_tg_bot.py --check      # verify token, chat access and Danbooru reachability
-  python danbooru_tg_bot.py --dry-run    # pick + download, but do not send or record anything
-  python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
-  python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
-  python danbooru_tg_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
-  python danbooru_tg_bot.py --post-index     # publish / refresh the character index posts and exit
-  python danbooru_tg_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
+  python universal_danbooru_bot.py --check      # verify token, chat access and Danbooru reachability
+  python universal_danbooru_bot.py --dry-run    # pick + download, but do not send or record anything
+  python universal_danbooru_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
+  python universal_danbooru_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
+  python universal_danbooru_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
+  python universal_danbooru_bot.py --post-index     # publish / refresh the character index posts and exit
+  python universal_danbooru_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
 
 INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, GitHub Actions'
 `schedule:` line, ...) decides how often the script runs.
@@ -5784,7 +5783,7 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
             f"• <code>backup_gist_file</code>: <code>{_e(cfg.backup_gist_file)}</code>{_m('backup_gist_file')}",
             f"• <code>self_update</code> <i>(env-only)</i>: <b>{'ON' if _env_on('SELF_UPDATE') else 'OFF'}</b> ({env_float('SELF_UPDATE_HOURS', 6):g}h)",
             "",
-            "<i>Secrets/bootstrap keys (TELEGRAM_BOT_TOKEN, GITHUB_TOKEN, ADMIN_USER_ID, DANBOORU_API_KEY, SELF_UPDATE_URL/SHA256) stay env-only.</i>",
+            "<i>Bootstrap secrets (TELEGRAM_BOT_TOKEN, GITHUB_TOKEN, ADMIN_USER_ID, SELF_UPDATE_URL/SHA256) stay env-only. Source credentials can be managed with /credentials.</i>",
         ]
     elif sec == "overrides":
         ov = state.get("overrides") or {}
