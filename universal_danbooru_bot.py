@@ -11,13 +11,14 @@ Configure any anime, game, series, character list, or tag theme via .env:
   CUSTOM_BIRTHDAYS=firefly=07-02; ...       (optional custom character birthdays)
   DISCOVER_MAX_CHARS=80                     (max auto-discovered characters per series)
 
-Built on the audited Revision 7 architecture (Python 3.8+ standard library, no pip dependencies).
+Built on the audited Revision 7 architecture (100% Python 3.8+ stdlib, single file, no database).
 
 Built for tiny free hosts:
   * Python 3.8+ standard library only (no pip install, no Pillow, no tqdm).
   * Downloads and uploads are streamed in 64 KB chunks, so RAM use stays small.
-  * Media temp files are removed after sending. Runtime state is kept under DATA_DIR;
-    reverse-image lookup is optional and stores its cache in a local SQLite file.
+  * Disk use is a few MB at most: temp files are removed right after sending (and any
+    leftovers from a crashed run are wiped at the next start). The only thing kept is
+    data/history.json (~15 bytes per image) and a small data/characters.json cache.
 
 Setup
 -----
@@ -98,9 +99,6 @@ Setup
      SELF_UPDATE_SHA256=          # optional SHA-256 pin; blank disables digest verification
      ADMIN_USER_ID=               # your numeric Telegram user id (or comma list) to enable the interactive
                                   # admin DM dashboard (/start, /status, /post, /pause, /set, /fav, /logs, /update)
-      SAUCE_LOOKUP_ENABLED=0       # 1 = enable /sauce, /sfw, /nsfw, /art, /anime and inline source lookup
-      SAUCENAO_API_KEY=            # optional shared SauceNAO key; users can set personal keys with /setkey
-      TRACE_MOE_API_KEY=           # optional trace.moe sponsor key
      BACKUP_GIST_ID=              # optional private GitHub Gist ID for automatic backup + auto-restore on wipe
      GITHUB_TOKEN=                # GitHub token with 'gist' scope (needed when BACKUP_GIST_ID is set)
      BACKUP_GIST_FILE=bot_backup.json  # filename inside the Gist (use bot1.json / bot2.json for two hosts)
@@ -113,13 +111,13 @@ Setup
 
 Run
 ---
-  python universal_danbooru_bot.py --check      # verify token, chat access and Danbooru reachability
-  python universal_danbooru_bot.py --dry-run    # pick + download, but do not send or record anything
-  python universal_danbooru_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
-  python universal_danbooru_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
-  python universal_danbooru_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
-  python universal_danbooru_bot.py --post-index     # publish / refresh the character index posts and exit
-  python universal_danbooru_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
+  python danbooru_tg_bot.py --check      # verify token, chat access and Danbooru reachability
+  python danbooru_tg_bot.py --dry-run    # pick + download, but do not send or record anything
+  python danbooru_tg_bot.py --once       # one batch now, then exit  (use with cron / schedulers)
+  python danbooru_tg_bot.py --loop       # run forever, one batch every INTERVAL_MINUTES
+  python danbooru_tg_bot.py --wallpaper pc|mobile   # send one wallpaper drop now and exit
+  python danbooru_tg_bot.py --post-index     # publish / refresh the character index posts and exit
+  python danbooru_tg_bot.py --check-official # check HoYoLAB now for official birthday/calendar posts
 
 INTERVAL_MINUTES only matters for --loop. With --once the *scheduler* (cron, GitHub Actions'
 `schedule:` line, ...) decides how often the script runs.
@@ -150,6 +148,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+import zlib
 import base64
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -629,6 +628,95 @@ def _tag_to_hashtag(tag: str) -> str:
     return f"#{clean}" if clean else ""
 
 
+VALID_SOURCES = ("danbooru", "yandere", "konachan", "gelbooru", "wallhaven")
+_SOURCE_ALIASES = {
+    "dan": "danbooru", "danbooru": "danbooru",
+    "yan": "yandere", "yandere": "yandere", "yande.re": "yandere",
+    "kona": "konachan", "konachan": "konachan",
+    "gel": "gelbooru", "gelbooru": "gelbooru",
+    "wh": "wallhaven", "wallhaven": "wallhaven", "wallheaven": "wallhaven",
+}
+
+
+def _norm_source(name: str) -> str:
+    return _SOURCE_ALIASES.get((name or "").strip().lower(), "")
+
+
+def parse_sources_list(raw: str) -> List[str]:
+    out: List[str] = []
+    for tok in re.split(r"[,;\s]+", raw or ""):
+        s = _norm_source(tok)
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+_ADMIN_CREDENTIAL_ATTRIBUTES = {
+    "danbooru_login": "login",
+    "danbooru_api_key": "api_key",
+    "danbooru_url": "danbooru",
+    "gelbooru_user_id": "gelbooru_user_id",
+    "gelbooru_api_key": "gelbooru_api_key",
+    "gelbooru_url": "gelbooru_url",
+    "wallhaven_api_key": "wallhaven_api_key",
+    "wallhaven_url": "wallhaven_url",
+}
+_ADMIN_CREDENTIAL_ENV = {
+    "danbooru_login": "DANBOORU_LOGIN",
+    "danbooru_api_key": "DANBOORU_API_KEY",
+    "danbooru_url": "DANBOORU_URL",
+    "gelbooru_user_id": "GELBOORU_USER_ID",
+    "gelbooru_api_key": "GELBOORU_API_KEY",
+    "gelbooru_url": "GELBOORU_URL",
+    "wallhaven_api_key": "WALLHAVEN_API_KEY",
+    "wallhaven_url": "WALLHAVEN_URL",
+}
+
+
+def _save_admin_credential(cfg: "Config", key: str, value: Optional[str]) -> str:
+    """Persist an admin-managed API setting locally; this file is intentionally not backed up."""
+    if key not in _ADMIN_CREDENTIAL_ATTRIBUTES:
+        raise ValueError("unknown credential key")
+    creds = dict(cfg.admin_credentials)
+    if value is None:
+        creds.pop(key, None)
+        env_name = _ADMIN_CREDENTIAL_ENV[key]
+        default = {
+            "danbooru_url": "https://danbooru.donmai.us",
+            "gelbooru_url": "https://gelbooru.com",
+            "wallhaven_url": "https://wallhaven.cc",
+        }.get(key, "")
+        setattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], (os.environ.get(env_name) or default).strip())
+    else:
+        value = value.strip()
+        if not value:
+            raise ValueError("value cannot be empty; use /credentials clear <key>")
+        if key.endswith("_url"):
+            parsed = urllib.parse.urlsplit(value)
+            if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+                raise ValueError("source URL must be HTTPS and must not contain credentials")
+            value = value.rstrip("/")
+        if key == "gelbooru_user_id" and not value.isdigit():
+            raise ValueError("Gelbooru user ID must be numeric")
+        creds[key] = value
+        setattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], value)
+    cfg.credentials_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg.credentials_path.with_name(cfg.credentials_path.name + ".new")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(creds, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, cfg.credentials_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    cfg.admin_credentials = creds
+    return "cleared" if value is None else "saved"
+
+
 class Config:
     def __init__(self) -> None:
         e = os.environ.get
@@ -763,10 +851,30 @@ class Config:
         self.max_bytes = int(max(0.1, env_float("MAX_MB", 10.0)) * 1024 * 1024)
         if self.send_as == "photo":
             self.max_bytes = min(self.max_bytes, 10 * 1024 * 1024)  # Telegram's photo limit
+        self.data_dir = Path(e("DATA_DIR") or Path(__file__).resolve().parent / "data")
         self.login = (e("DANBOORU_LOGIN") or "").strip()
         self.api_key = (e("DANBOORU_API_KEY") or "").strip()
-        self.data_dir = Path(e("DATA_DIR") or Path(__file__).resolve().parent / "data")
         self.danbooru = (e("DANBOORU_URL") or "https://danbooru.donmai.us").rstrip("/")
+        self.yandere_url = (e("YANDERE_URL") or "https://yande.re").rstrip("/")
+        self.konachan_url = (e("KONACHAN_URL") or "https://konachan.com").rstrip("/")
+        self.gelbooru_url = (e("GELBOORU_URL") or "https://gelbooru.com").rstrip("/")
+        self.wallhaven_url = (e("WALLHAVEN_URL") or "https://wallhaven.cc").rstrip("/")
+        self.gelbooru_user_id = (e("GELBOORU_USER_ID") or "").strip()
+        self.gelbooru_api_key = (e("GELBOORU_API_KEY") or "").strip()
+        self.wallhaven_api_key = (e("WALLHAVEN_API_KEY") or "").strip()
+        self.sources = parse_sources_list(e("SOURCES") or "danbooru") or ["danbooru"]
+        self.wp_sources = parse_sources_list(e("WALLPAPER_SOURCES") or "")
+        self.credentials_path = self.data_dir / "admin_credentials.json"
+        self.admin_credentials = {}
+        try:
+            loaded_credentials = json.loads(self.credentials_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_credentials, dict):
+                self.admin_credentials = {str(k): str(v) for k, v in loaded_credentials.items() if isinstance(v, str)}
+        except (OSError, ValueError):
+            pass
+        for credential_key, attribute in _ADMIN_CREDENTIAL_ATTRIBUTES.items():
+            if credential_key in self.admin_credentials:
+                setattr(self, attribute, self.admin_credentials[credential_key])
         self.tg_api = (e("TELEGRAM_API") or "https://api.telegram.org").rstrip("/")
         self.port = env_int("PORT", 0, 0, 65535)
         self.admin_ids = {int(x) for x in re.findall(r"\d+", e("ADMIN_USER_ID") or "")}
@@ -844,6 +952,8 @@ class Config:
             "backup_gist_file": self.backup_gist_file,
             "backup_hours": self.backup_hours,
             "backup_chat_id": self.backup_chat_id,
+            "sources": list(self.sources),
+            "wp_sources": list(self.wp_sources),
         }
 
     def check_telegram(self) -> None:
@@ -881,6 +991,19 @@ def _is_permanent_media_error(exc: TelegramError) -> bool:
         return False
     low = exc.desc.lower()
     return any(h in low for h in _TG_MEDIA_400_HINTS)
+
+
+def _source_download_headers(cfg: Config, url: str) -> Dict[str, str]:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if "yande.re" in host:
+        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.yandere_url + "/"}
+    if "konachan" in host:
+        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.konachan_url + "/"}
+    if "gelbooru" in host:
+        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.gelbooru_url + "/"}
+    if "wallhaven" in host:
+        return {"User-Agent": UA, "Accept": "image/*,*/*", "Referer": cfg.wallhaven_url + "/"}
+    return _danbooru_headers(cfg, "image/*,*/*")
 
 
 def _danbooru_headers(cfg: Config, accept: str = "application/json") -> Dict[str, str]:
@@ -939,7 +1062,8 @@ def download_file(cfg: Config, url: str, dest: Path, max_bytes: int, retries: in
     last: Optional[Exception] = None
     for attempt in range(retries + 1):
         try:
-            req = urllib.request.Request(url, headers=_danbooru_headers(cfg, "image/*,*/*"))
+            dl_headers = _source_download_headers(cfg, url)
+            req = urllib.request.Request(url, headers=dl_headers)
             with urllib.request.urlopen(req, timeout=60) as r:
                 declared = r.headers.get("Content-Length")
                 if declared and int(declared) > max_bytes:
@@ -2277,20 +2401,24 @@ def parse_gender_overrides(text: str) -> Dict[str, str]:
     return out
 
 
+_GENDER_OVR_WARNED: Set[Tuple[str, int]] = set()
+
+
 def apply_gender_overrides(cfg: Config, chars: Dict[str, dict]) -> Dict[str, dict]:
     """Copy of chars with GENDER_OVERRIDES and MASCOT_TAGS applied (on-disk cache untouched)."""
-    # Overrides can be applied before the character roster has been loaded. Avoid
-    # warning that every configured name is missing until there is data to check.
     if not chars:
         return chars
-    if not cfg.gender_overrides and not cfg.mascots:
+    if not chars or (not cfg.gender_overrides and not cfg.mascots):
         return chars
     out = {l: dict(v) for l, v in chars.items()}
     for name, gender in cfg.gender_overrides.items():
         want = {default_tag(name), _norm_tag(name)}
         hit = [l for l, v in out.items() if l.lower() == name or want & set(v["tags"])]
         if not hit:
-            log(f"[WARN] GENDER_OVERRIDES: no character matches '{name}'")
+            wkey = (name, len(out))
+            if wkey not in _GENDER_OVR_WARNED:
+                _GENDER_OVR_WARNED.add(wkey)
+                log(f"[WARN] GENDER_OVERRIDES: no character matches '{name}'")
         for l in hit:
             out[l]["gender"] = gender
     if cfg.mascots:
@@ -2624,6 +2752,203 @@ def score_post_quality(
 # Picking posts
 # --------------------------------------------------------------------------------------
 
+def _http_get_json(url: str, headers: Dict[str, str], retries: int = 2):
+    last: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code not in (429, 500, 502, 503, 504):
+                break
+            time.sleep(min(int(exc.headers.get("Retry-After", "0") or 0) or 3 * (attempt + 1), 30))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last = exc
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"HTTP JSON request failed ({url.split('?', 1)[0]}): {last}")
+
+
+def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str = "") -> List[dict]:
+    """Fetch random posts from Yande.re or Konachan (/post.json) and normalize to Danbooru shape."""
+    base = cfg.yandere_url if source == "yandere" else cfg.konachan_url
+    tags_parts = [char_tag.strip()] if char_tag.strip() else []
+    if narrow and not narrow.startswith("rating:"):
+        tags_parts.append(narrow)
+    elif cfg.ratings and len(cfg.ratings) == 1:
+        r_map = {"g": "s", "s": "q", "q": "q", "e": "e"}
+        tags_parts.append(f"rating:{r_map.get(cfg.ratings[0], 's')}")
+    tags_parts.append("order:random")
+    q = " ".join(p for p in tags_parts if p)
+    url = f"{base}/post.json?{urllib.parse.urlencode({'tags': q, 'limit': '40'})}"
+    rows = _http_get_json(url, {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
+    if not isinstance(rows, list):
+        return []
+    r_norm = {"s": "g", "q": "q", "e": "e"}
+    out: List[dict] = []
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        furl = str(r.get("file_url") or "")
+        ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or str(r.get("file_ext") or "jpg")
+        out.append({
+            "id": int(r["id"]),
+            "md5": str(r.get("md5") or ""),
+            "file_ext": ext,
+            "file_size": int(r.get("file_size") or 0),
+            "file_url": furl,
+            "large_file_url": str(r.get("sample_url") or r.get("jpeg_url") or furl),
+            "image_width": int(r.get("width") or 0),
+            "image_height": int(r.get("height") or 0),
+            "rating": r_norm.get(str(r.get("rating") or "s").lower(), "g"),
+            "score": int(r.get("score") or 0),
+            "tag_string": str(r.get("tags") or ""),
+            "tag_string_character": char_tag.split()[0] if char_tag else "",
+            "tag_string_copyright": " ".join(cfg.series_tags) if cfg.series_tags else "",
+            "tag_string_artist": str(r.get("author") or ""),
+            "is_deleted": str(r.get("status") or "") == "deleted",
+            "is_banned": False,
+            "_source": source,
+            "_post_url": f"{base}/post/show/{int(r['id'])}",
+        })
+    return out
+
+
+def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[dict]:
+    """Fetch random posts from Gelbooru DAPI JSON and normalize to Danbooru shape."""
+    base = cfg.gelbooru_url
+    tags_parts = [char_tag.strip()] if char_tag.strip() else []
+    if narrow and not narrow.startswith("rating:"):
+        tags_parts.append(narrow)
+    elif cfg.ratings and len(cfg.ratings) == 1:
+        r_map = {"g": "general", "s": "sensitive", "q": "questionable", "e": "explicit"}
+        tags_parts.append(f"rating:{r_map.get(cfg.ratings[0], 'general')}")
+    tags_parts.append("sort:random")
+    params: Dict[str, str] = {
+        "page": "dapi", "s": "post", "q": "index", "json": "1",
+        "limit": "40", "tags": " ".join(p for p in tags_parts if p),
+    }
+    if cfg.gelbooru_user_id and cfg.gelbooru_api_key:
+        params["user_id"] = cfg.gelbooru_user_id
+        params["api_key"] = cfg.gelbooru_api_key
+    url = f"{base}/index.php?{urllib.parse.urlencode(params)}"
+    data = _http_get_json(url, {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"})
+    rows = data.get("post", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not isinstance(rows, list):
+        return []
+    r_norm = {"general": "g", "safe": "g", "sensitive": "s", "questionable": "q", "explicit": "e", "g": "g", "s": "s", "q": "q", "e": "e"}
+    out: List[dict] = []
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        furl = str(r.get("file_url") or "")
+        ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or "jpg"
+        out.append({
+            "id": int(r["id"]),
+            "md5": str(r.get("md5") or ""),
+            "file_ext": ext,
+            "file_size": 0,
+            "file_url": furl,
+            "large_file_url": str(r.get("sample_url") or furl),
+            "image_width": int(r.get("width") or 0),
+            "image_height": int(r.get("height") or 0),
+            "rating": r_norm.get(str(r.get("rating") or "general").lower(), "g"),
+            "score": int(r.get("score") or 0),
+            "tag_string": str(r.get("tags") or ""),
+            "tag_string_character": char_tag.split()[0] if char_tag else "",
+            "tag_string_copyright": " ".join(cfg.series_tags) if cfg.series_tags else "",
+            "tag_string_artist": "",
+            "is_deleted": False,
+            "is_banned": False,
+            "_source": "gelbooru",
+            "_post_url": f"{base}/index.php?page=post&s=view&id={int(r['id'])}",
+        })
+    return out
+
+
+def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> List[dict]:
+    """Fetch random wallpapers/art from Wallhaven API v1 and normalize to Danbooru shape."""
+    base = cfg.wallhaven_url
+    clean_q = re.sub(r"[()]+", " ", query_tag.replace("_", " ")).strip()
+    if clean_q.lower() in ("1girl", "1boy", "solo"):
+        clean_q = "anime"
+    r_set = set(cfg.ratings) if cfg.ratings else {"g", "s", "q", "e"}
+    p_sfw = "1" if "g" in r_set else "0"
+    p_sketchy = "1" if ("s" in r_set or "q" in r_set) else "0"
+    p_nsfw = "1" if ("e" in r_set and cfg.wallhaven_api_key) else "0"
+    if p_sfw == "0" and p_sketchy == "0" and p_nsfw == "0":
+        p_sfw = "1"
+    params: Dict[str, str] = {
+        "q": clean_q,
+        "categories": "111",
+        "purity": f"{p_sfw}{p_sketchy}{p_nsfw}",
+        "sorting": "random",
+    }
+    if wp_kind == "pc":
+        params["ratios"] = "16x9,16x10,21x9"
+    elif wp_kind == "mobile":
+        params["ratios"] = "9x16,9x18,10x16"
+    headers = {"User-Agent": UA, "Accept": "application/json", "Referer": base + "/"}
+    if cfg.wallhaven_api_key:
+        headers["X-API-Key"] = cfg.wallhaven_api_key
+    url = f"{base}/api/v1/search?{urllib.parse.urlencode(params)}"
+    data = _http_get_json(url, headers)
+    rows = data.get("data", []) if isinstance(data, dict) else []
+    if not isinstance(rows, list):
+        return []
+    pur_map = {"sfw": "g", "sketchy": "s", "nsfw": "e"}
+    out: List[dict] = []
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("id"):
+            continue
+        wh_id = str(r["id"])
+        num_id = int(zlib.crc32(f"wh:{wh_id}".encode("utf-8")) | 0x80000000)
+        furl = str(r.get("path") or "")
+        thumbs = r.get("thumbs") if isinstance(r.get("thumbs"), dict) else {}
+        lurl = str(thumbs.get("large") or thumbs.get("original") or furl)
+        ext = Path(urllib.parse.urlparse(furl).path).suffix.lstrip(".").lower() or "jpg"
+        out.append({
+            "id": num_id,
+            "md5": f"wh:{wh_id}",
+            "file_ext": ext,
+            "file_size": int(r.get("file_size") or 0),
+            "file_url": furl,
+            "large_file_url": lurl,
+            "image_width": int(r.get("dimension_x") or 0),
+            "image_height": int(r.get("dimension_y") or 0),
+            "rating": pur_map.get(str(r.get("purity") or "sfw").lower(), "g"),
+            "score": int(r.get("favorites") or 0),
+            "tag_string": "",
+            "tag_string_character": query_tag.split()[0] if query_tag else "",
+            "tag_string_copyright": " ".join(cfg.series_tags) if cfg.series_tags else "",
+            "tag_string_artist": "",
+            "is_deleted": False,
+            "is_banned": False,
+            "_source": "wallhaven",
+            "_raw_id": wh_id,
+            "_post_url": str(r.get("url") or f"{base}/w/{wh_id}"),
+        })
+    return out
+
+
+def fetch_source_posts(cfg: Config, source: str, query_tag: str, narrow: str = "", wp_kind: str = "") -> List[dict]:
+    src_name = _norm_source(source) or "danbooru"
+    if src_name == "danbooru":
+        rows = fetch_random_posts(cfg, query_tag, narrow)
+        for r in rows:
+            r.setdefault("_source", "danbooru")
+            r.setdefault("_post_url", f"{cfg.danbooru}/posts/{int(r.get('id') or 0)}")
+        return rows
+    if src_name in ("yandere", "konachan"):
+        return _fetch_moebooru_posts(cfg, src_name, query_tag, narrow)
+    if src_name == "gelbooru":
+        return _fetch_gelbooru_posts(cfg, query_tag, narrow)
+    if src_name == "wallhaven":
+        return _fetch_wallhaven_posts(cfg, query_tag, wp_kind=wp_kind)
+    return []
+
+
 def fetch_random_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[dict]:
     """40 random posts of a tag. Automatically falls back on HTTP 422 (free/member 2-tag search limit,
     including random=true counting toward the tag limit) since rating and require_tags are also enforced locally."""
@@ -2752,7 +3077,7 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
         if artists & excl_artists:
             return False
     tags = set(str(post.get("tag_string") or "").lower().split())
-    if series_check and series_enforced(cfg):
+    if series_check and series_enforced(cfg) and str(post.get("_source") or "danbooru") != "wallhaven":
         copyrights = set(str(post.get("tag_string_copyright") or "").lower().split())
         if not copyrights & set(cfg.series_tags):
             return False                                  # a character from another franchise
@@ -2775,6 +3100,8 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
                 return False                              # mascot search: at most one real character (it gets the credit)
         elif extra:
             return False                                  # another character is tagged in this post
+    if str(post.get("_source") or "") == "wallhaven":
+        return not (excl & tags)  # Wallhaven search JSON omits booru tags like 'solo'
     return req <= tags and not (excl & tags)
 
 
@@ -2845,7 +3172,8 @@ def artist_credit(cfg: Config, items: List["Picked"]) -> str:
             continue
         seen.add(name.lower())
         label = html.escape(name.replace("_", " "))
-        url = html.escape(f"{cfg.danbooru}/posts/{int(it.post.get('id') or 0)}", quote=True)
+        raw_url = str(it.post.get("_post_url") or "") or f"{cfg.danbooru}/posts/{int(it.post.get('id') or 0)}"
+        url = html.escape(raw_url, quote=True)
         links.append(f'<a href="{url}">{label}</a>')
     return ("🎨 " + " · ".join(links)) if links else ""
 
@@ -2972,7 +3300,8 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
 
 
 def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[State] = None,
-             profile_override: str = "", count_override: int = 0, slot_time: str = "") -> int:
+             profile_override: str = "", count_override: int = 0, slot_time: str = "",
+             source_override: str = "") -> int:
     tmp_root = cfg.data_dir / "tmp"
     shutil.rmtree(tmp_root, ignore_errors=True)      # wipe leftovers of any crashed run
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -2988,6 +3317,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
         pfilters = profile_filters(cfg, prof)
         claimed: Set[int] = set()
         recent_artists: Set[str] = set()
+        active_sources = [source_override] if source_override else (list(cfg.sources) or ["danbooru"])
 
         eff_mode = str(prof.get("mode") or "auto")
         if eff_mode == "auto":
@@ -3007,7 +3337,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 qtag = str(chosen_it["value"])
                 ikind = str(chosen_it["kind"])
                 try:
-                    posts = fetch_random_posts(cfg, qtag)
+                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag)
                 except Exception as exc:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
@@ -3049,7 +3379,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     break
                 qtag = random.choice(search_tags)
                 try:
-                    posts = fetch_random_posts(cfg, qtag)
+                    posts = fetch_source_posts(cfg, random.choice(active_sources), qtag)
                 except Exception as exc:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
@@ -3106,7 +3436,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 for tag in tags:
                     attempts += 1
                     try:
-                        posts = fetch_random_posts(cfg, tag)
+                        posts = fetch_source_posts(cfg, random.choice(active_sources), tag)
                     except Exception as exc:
                         log(f"[WARN] {exc}")
                         time.sleep(2)
@@ -3149,7 +3479,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
             slot_req = int(count_override or cfg.count) if slot_time else 0
             for it in picked:
                 q_rec = qm.enqueue(
-                    "danbooru", it.post, it.tag, it.char_tag,
+                    str(it.post.get("_source") or "danbooru"), it.post, it.tag, it.char_tag,
                     kind="post", mode=cfg.send_as,
                     slot_time=slot_time, slot_date=slot_day, slot_requested=slot_req,
                 )
@@ -3353,7 +3683,7 @@ def send_wallpapers(cfg: Config, hist: History, items: List[Picked], kind: str) 
 
 def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                   dry_run: bool = False, count_override: Optional[int] = None,
-                  state: Optional[State] = None) -> int:
+                  state: Optional[State] = None, source_override: str = "") -> int:
     target_count = max(1, int(count_override)) if count_override is not None else cfg.wp_count
     tmp_root = cfg.data_dir / "tmp_wp"
     shutil.rmtree(tmp_root, ignore_errors=True)
@@ -3384,6 +3714,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
         claimed: Set[int] = set()
         used: Set[str] = set()
         tries = 0
+        wp_srcs = [source_override] if source_override else (list(cfg.wp_sources) or list(cfg.sources) or ["danbooru"])
         for label in labels:
             if len(picked) >= target_count or tries >= 30 or STOP.is_set():
                 break
@@ -3391,7 +3722,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
             tag = random.choice(tags)
             tries += 1
             try:
-                posts = fetch_random_posts(cfg, tag)
+                posts = fetch_source_posts(cfg, random.choice(wp_srcs), tag, wp_kind=kind)
             except Exception as exc:
                 log(f"[WARN] {exc}")
                 time.sleep(2)
@@ -3437,7 +3768,7 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
             engine = DeliveryEngine(cfg, hist, qm)
             delivered_now = 0
             for it in picked:
-                q_rec = qm.enqueue("danbooru", it.post, it.tag, it.char_tag, kind="wallpaper", wp_kind=kind, mode=cfg.wp_send)
+                q_rec = qm.enqueue(str(it.post.get("_source") or "danbooru"), it.post, it.tag, it.char_tag, kind="wallpaper", wp_kind=kind, mode=cfg.wp_send)
                 claimed_q = qm.claim(q_rec["id"])
                 if claimed_q and engine.deliver_wallpaper_item(claimed_q, tmp_root):
                     delivered_now += 1
@@ -3471,7 +3802,8 @@ def birthday_labels(chars: Dict[str, dict], today_md: str, leap: bool, cfg: Opti
 
 def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Optional[State] = None,
                  kind_label: str = "birthday",
-                 rating_plan: Optional[List[Tuple[List[str], int]]] = None) -> int:
+                 rating_plan: Optional[List[Tuple[List[str], int]]] = None,
+                 source_override: str = "") -> int:
     tmp_root = cfg.data_dir / "tmp_bday"
     shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True, exist_ok=True)
@@ -3496,7 +3828,8 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                     break
                 tag = random.choice(tags)
                 try:
-                    posts = fetch_random_posts(cfg, tag, narrow)
+                    b_srcs = [source_override] if source_override else (list(cfg.sources) or ["danbooru"])
+                    posts = fetch_source_posts(cfg, random.choice(b_srcs), tag, narrow)
                 except Exception as exc:
                     log(f"[WARN] {exc}")
                     time.sleep(2)
@@ -3519,7 +3852,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
             engine = DeliveryEngine(cfg, hist, qm)
             claimed_pairs: List[Tuple[Picked, dict]] = []
             for it in picked:
-                q_rec = qm.enqueue("danbooru", it.post, it.tag, it.char_tag, kind="post", mode=cfg.send_as)
+                q_rec = qm.enqueue(str(it.post.get("_source") or "danbooru"), it.post, it.tag, it.char_tag, kind="post", mode=cfg.send_as)
                 claimed_q = qm.claim(q_rec["id"])
                 if claimed_q is not None:
                     claimed_pairs.append((it, claimed_q))
@@ -4090,10 +4423,10 @@ def _env_on(name: str) -> bool:
 
 
 def self_update() -> str:
-    """Download the newest script and enabled companion files; return status.
+    """Download the newest script and replace this file. Returns 'updated', 'current' or 'failed'.
 
     When configured, the download must match the SHA-256 pin. It must also look like this script and compile.
-    Reverse-image search also downloads sauce_lookup.py beside this script. Previous files are backed up.
+    The old file is kept as <name>.py.bak, and any problem leaves the current version in place.
     """
     url = (os.environ.get("SELF_UPDATE_URL") or SELF_UPDATE_URL_DEFAULT).strip()
     expected_sha256 = (os.environ.get("SELF_UPDATE_SHA256") or "").strip().lower()
@@ -4386,6 +4719,7 @@ ADMIN_MENU_COMMANDS = [
     {"command": "pause", "description": "Pause scheduled posting"},
     {"command": "resume", "description": "Resume scheduled posting"},
     {"command": "set", "description": "Live override any setting: /set <key> <value>"},
+    {"command": "credentials", "description": "Manage Danbooru, Gelbooru, and Wallhaven API settings"},
     {"command": "unset", "description": "Revert one setting to .env: /unset <key>"},
     {"command": "config", "description": "Interactive config browser & live overrides"},
     {"command": "resetconfig", "description": "Clear live overrides back to .env"},
@@ -4395,7 +4729,8 @@ ADMIN_MENU_COMMANDS = [
     {"command": "retry", "description": "Retry all failed queue items"},
     {"command": "clearqueue", "description": "Clear pending content queue (with confirm)"},
     {"command": "skip", "description": "Skip the next scheduled slot"},
-    {"command": "focus", "description": "View/switch bot focus: /focus [series|tags|genshin|all|hashtags|reset]"},
+    {"command": "sources", "description": "Toggle image sources: /sources [use|add|del|wp]"},
+    {"command": "focus", "description": "View/switch bot focus: /focus [add|del|weight|series|tags|genshin|all|reset]"},
     {"command": "tag", "description": "Search official Danbooru tags: /tag [series|char|artist|general] <query>"},
     {"command": "profiles", "description": "List content tag profiles"},
     {"command": "setprofile", "description": "Switch active profile: /setprofile <name>"},
@@ -4428,6 +4763,7 @@ _RATING_WORDS = {
 _ENV_ONLY_KEYS = {
     "telegram_bot_token", "token", "admin_user_id", "admin_ids",
     "danbooru_login", "danbooru_api_key", "login", "api_key",
+    "gelbooru_user_id", "gelbooru_api_key", "wallhaven_api_key",
     "github_token", "self_update", "self_update_url", "self_update_sha256",
     "self_update_hours", "data_dir", "port", "run_mode", "publish",
     "telegram_api", "danbooru_url", "tz",
@@ -4448,6 +4784,8 @@ _OVERRIDE_ALIASES: Dict[str, str] = {
     "max_mb": "max_mb",
     "max_history": "max_history",
     # Focus & discovery
+    "sources": "sources", "source": "sources",
+    "wp_sources": "wp_sources", "wallpaper_sources": "wp_sources",
     "bot_preset": "bot_preset", "preset": "bot_preset",
     "series_tags": "series_tags", "series": "series_tags",
     "search_tags": "search_tags",
@@ -4567,7 +4905,7 @@ _CHOICE_OVERRIDE_SPECS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 
 _SET_CATEGORY_KEYS: Dict[str, List[str]] = {
     "schedule": ["interval", "count", "schedule_slots", "quiet_hours", "daily_limit", "missed_slot_policy", "send_as", "approval_mode", "chat_id", "max_mb", "max_history"],
-    "focus": ["bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
+    "focus": ["sources", "wp_sources", "bot_preset", "series_tags", "search_tags", "default_hashtags", "extra_hashtags", "active_profile", "discover_max_chars", "characters", "mascots", "character_tags", "strict_char"],
     "filters": ["rating", "min_score", "min_posts", "require_tags", "exclude_tags", "min_aspect", "max_aspect", "score_weight", "artist_credit"],
     "gender": ["gender", "female_chance", "male_chance", "max_streak", "gender_overrides", "favorites", "fav_chance", "fav_min", "fav_max"],
     "wallpaper": ["wp_per_day", "wp_hour", "wp_type", "wp_count", "wp_send", "wp_max_mb", "wp_min_px"],
@@ -4721,6 +5059,13 @@ def apply_state_overrides(cfg: Config, state: State) -> None:
         if "characters" in ov:
             raw_ch = str(ov["characters"] or "").strip()
             cfg.only_chars = [] if (not raw_ch or raw_ch.lower() == "none") else [c.strip() for c in raw_ch.split(",") if c.strip()]
+        if "sources" in ov:
+            parsed_srcs = parse_sources_list(",".join(ov["sources"]) if isinstance(ov["sources"], list) else str(ov["sources"] or ""))
+            cfg.sources = parsed_srcs or ["danbooru"]
+        if "wp_sources" in ov:
+            raw_ws = ov["wp_sources"]
+            ws_txt = ",".join(raw_ws) if isinstance(raw_ws, list) else str(raw_ws or "")
+            cfg.wp_sources = [] if ws_txt.strip().lower() in ("", "none", "auto", "clear") else parse_sources_list(ws_txt)
         if "mascots" in ov:
             raw_ms = ov["mascots"]
             parts = raw_ms if isinstance(raw_ms, list) else re.split(r"[,;\n]+", str(raw_ms or ""))
@@ -4942,6 +5287,22 @@ def _set_override(cfg: Config, state: State, key: str, value: str) -> Tuple[bool
         else:
             ov[k] = raw_v
             display_val = raw_v
+    elif k == "sources":
+        parsed_srcs = parse_sources_list(raw_v)
+        if not parsed_srcs:
+            return False, f"sources must include at least one of: {', '.join(VALID_SOURCES)}"
+        ov["sources"] = parsed_srcs
+        display_val = ", ".join(parsed_srcs)
+    elif k == "wp_sources":
+        if v_low in ("none", "auto", "clear", "empty"):
+            ov["wp_sources"] = []
+            display_val = "(follow SOURCES)"
+        else:
+            parsed_ws = parse_sources_list(raw_v)
+            if not parsed_ws:
+                return False, f"wp_sources must be from: {', '.join(VALID_SOURCES)} (or <code>auto</code>)"
+            ov["wp_sources"] = parsed_ws
+            display_val = ", ".join(parsed_ws)
     elif k in ("characters", "mascots", "character_tags", "require_tags", "exclude_tags", "backup_chat_id", "backup_gist_id"):
         if v_low in ("none", "clear", "empty"):
             ov[k] = ""
@@ -5335,6 +5696,7 @@ def _build_config_view(cfg: Config, state: State, section: str = "overview") -> 
         lines = [
             "🎯 <b>Config · Focus &amp; Discovery</b>",
             "",
+            f"• <code>sources</code> (<code>SOURCES</code>): <code>{_e(', '.join(cfg.sources))}</code>{_m('sources')} · <code>wp_sources</code>: <code>{_e(', '.join(cfg.wp_sources) if cfg.wp_sources else '(follow SOURCES)')}</code>{_m('wp_sources')}",
             f"• <code>bot_preset</code> (<code>BOT_PRESET</code>): <b>{_e(cfg.bot_preset)}</b>{_m('bot_preset')} — <i>genshin | series | tags | all | characters</i>",
             f"• <b>Weighted mix</b>: <code>{_e(mix_txt)}</code>",
             f"• <code>series_tags</code> (<code>SERIES_TAGS</code>): <code>{_e(st_txt)}</code>{_m('series_tags')}",
@@ -5625,6 +5987,75 @@ def _parse_focus_add_entries(rest: str) -> Tuple[List[dict], Optional[str]]:
     if not out:
         return [], "Usage: <code>/focus add series honkai:_star_rail 2, series chainsaw_man 3</code>"
     return out, None
+
+
+def _build_sources_view(cfg: Config, state: State) -> Tuple[str, dict]:
+    active = set(cfg.sources)
+    wp_txt = ", ".join(cfg.wp_sources) if cfg.wp_sources else "(follow active sources)"
+    src_meta = [
+        ("danbooru", "Danbooru", "general anime/game art + character discovery"),
+        ("yandere", "Yande.re", "high-res scans & clean anime art"),
+        ("konachan", "Konachan", "desktop & widescreen wallpapers"),
+        ("gelbooru", "Gelbooru", "huge catalog (optional GELBOORU_API_KEY)"),
+        ("wallhaven", "Wallhaven", "curated PC/mobile wallpapers (optional WALLHAVEN_API_KEY)"),
+    ]
+    rows = [
+        f"{'✅' if k in active else '⬜'} <b>{lbl}</b> (<code>{k}</code>) — <i>{desc}</i>"
+        for k, lbl, desc in src_meta
+    ]
+    text = "\n".join([
+        "🌐 <b>Image Sources</b>",
+        "",
+        *rows,
+        "",
+        f"• Active batch sources: <code>{html.escape(', '.join(cfg.sources))}</code>",
+        f"• Wallpaper sources: <code>{html.escape(wp_txt)}</code>",
+        "",
+        "<b>Commands:</b>",
+        "• <code>/sources use danbooru,yandere</code> · <code>/sources wp wallhaven</code>",
+        "• <code>/post from wallhaven cyberpunk 3</code> · <code>/wallpaper pc from konachan</code>",
+    ])
+    toggles = [
+        {"text": f"{'✅' if k in active else '⬜'} {lbl}", "callback_data": f"src:toggle:{k}"}
+        for k, lbl, _ in src_meta
+    ]
+    kb = {
+        "inline_keyboard": [
+            toggles[:3],
+            toggles[3:],
+            [
+                {"text": "Danbooru Only", "callback_data": "src:preset:danbooru"},
+                {"text": "All Boorus", "callback_data": "src:preset:boorus"},
+                {"text": "All 5", "callback_data": "src:preset:all"},
+            ],
+            [{"text": "🖼 WP: Wallhaven", "callback_data": "src:wp:wallhaven"}, {"text": "🖼 WP: Follow Main", "callback_data": "src:wp:auto"}],
+            [{"text": "⬅️ Back to Dashboard", "callback_data": "view:dash"}],
+        ]
+    }
+    return text, kb
+
+
+def _extract_source_arg(args: List[str]) -> Tuple[str, List[str]]:
+    """Extract optional 'from <source>' or 'source:<name>' from /post, /dryrun, /wallpaper args."""
+    if not args:
+        return "", []
+    cleaned: List[str] = []
+    src_name = ""
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        low = tok.lower()
+        if low in ("from", "src") and i + 1 < len(args) and _norm_source(args[i + 1]):
+            src_name = _norm_source(args[i + 1])
+            i += 2
+            continue
+        if (low.startswith("source:") or low.startswith("src:") or low.startswith("from:")) and _norm_source(low.split(":", 1)[1]):
+            src_name = _norm_source(low.split(":", 1)[1])
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return src_name, cleaned
 
 
 def _build_focus_view(cfg: Config, state: State) -> str:
@@ -6034,6 +6465,8 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
             "• <code>/post reze_(chainsaw_man) s,q 5</code> — Combined ratings (<code>s</code> or <code>q</code>)",
             "• <code>/post reze_(chainsaw_man) s 3,q 5</code> — Multi-rating counts (3 <code>s</code> + 5 <code>q</code>)",
             "• <code>/post s 3,q 5</code> — Normal batch with per-rating counts",
+            "• <code>/post from wallhaven cyberpunk 3</code> — Post from a specific source (<code>danbooru|yandere|konachan|gelbooru|wallhaven</code>)",
+            "• <code>/wallpaper [pc|mobile] [from &lt;source&gt;]</code> — Trigger wallpaper drop (optional source)",
             "• <code>/dryrun [same args as /post]</code> — Test picks &amp; see scores/IDs in DM without sending",
             "• <code>/wallpaper [pc|mobile]</code> — Trigger an uncompressed wallpaper drop",
             "• <code>/official</code> — Check HoYoLAB official feed right now",
@@ -6058,6 +6491,8 @@ def _build_help_view(topic: str = "overview") -> Tuple[str, dict]:
         lines = [
             "🎯 <b>Help · Focus, Weighted Mixing, Profiles &amp; Tags</b>",
             "",
+            "• <code>/sources</code> — Interactive source toggles (Danbooru, Yande.re, Konachan, Gelbooru, Wallhaven)",
+            "• <code>/sources use yandere,konachan</code> · <code>/sources wp wallhaven</code>",
             "• <code>/focus</code> — Show current preset, weighted mix, tags, and hashtags",
             "• <code>/focus series honkai:_star_rail</code> — Switch to a series (auto-discovers chars)",
             "• <code>/focus tags scenery, night_sky</code> — Switch to pure tag search mode",
@@ -6169,16 +6604,16 @@ def _notify_admins_started(cfg: Config, hist: History, state: State) -> None:
 def _register_admin_menu(cfg: Config) -> None:
     """Register / command autocomplete menu scoped strictly to each admin's private DM."""
     sauce_commands = [
-        {"command": "sauce", "description": "Find image source"},
-        {"command": "sfw", "description": "Search SFW image sources"},
-        {"command": "nsfw", "description": "Search NSFW image sources"},
-        {"command": "art", "description": "Search illustration sources"},
-        {"command": "anime", "description": "Identify an anime frame"},
+        {"command": "sauce", "description": "Find image sources"},
+        {"command": "sfw", "description": "Safe source search"},
+        {"command": "nsfw", "description": "Search adult source databases"},
+        {"command": "art", "description": "Search art databases"},
+        {"command": "anime", "description": "Find anime episode from frame"},
         {"command": "spoiler", "description": "Toggle NSFW result spoilers"},
-        {"command": "setmask", "description": "Set a SauceNAO database filter"},
-        {"command": "setkey", "description": "Set your personal SauceNAO key"},
-        {"command": "delkey", "description": "Remove your SauceNAO key"},
-        {"command": "quota", "description": "View SauceNAO quota and cache"},
+        {"command": "setmask", "description": "Set SauceNAO database filter"},
+        {"command": "setkey", "description": "Set personal SauceNAO key"},
+        {"command": "delkey", "description": "Remove personal SauceNAO key"},
+        {"command": "quota", "description": "View search quota and cache"},
     ] if cfg.sauce_lookup_enabled else []
     if cfg.sauce_lookup_enabled:
         try:
@@ -6243,20 +6678,18 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                 if sauce_bot is not None and isinstance(inline_query, dict):
                     sauce_bot._submit(sauce_bot.handle_inline_query, inline_query)
                     continue
-
                 incoming_message = upd.get("message")
                 if sauce_bot is not None and isinstance(incoming_message, dict):
                     chat = incoming_message.get("chat") or {}
                     sender = (incoming_message.get("from") or {}).get("id")
-                    text = str(incoming_message.get("text") or incoming_message.get("caption") or "").strip()
-                    cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+                    msg_text = str(incoming_message.get("text") or incoming_message.get("caption") or "").strip()
+                    cmd = msg_text.split()[0].split("@")[0].lower() if msg_text.startswith("/") else ""
                     sauce_commands = {"/sauce", "/sfw", "/nsfw", "/art", "/anime", "/spoiler",
-                                     "/setmask", "/setkey", "/delkey", "/quota"}
+                                      "/setmask", "/setkey", "/delkey", "/quota"}
                     if cmd in ("/start", "/help") and sender not in cfg.admin_ids:
                         sauce_commands.add(cmd)
                     has_private_image = (
-                        str(chat.get("type") or "") == "private"
-                        and not cmd
+                        str(chat.get("type") or "") == "private" and not cmd
                         and sauce_bot.extract_image_info(incoming_message) is not None
                     )
                     if cmd in sauce_commands or has_private_image:
@@ -6338,6 +6771,35 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                         else:
                             _send_admin_msg(cfg, chat_id, txt, kb)
                         toast = f"Help: {topic}"
+                    elif data.startswith("src:"):
+                        _, act_s, val_s = (data.split(":", 2) + ["", ""])[:3]
+                        if act_s == "toggle":
+                            cur_s = list(cfg.sources)
+                            if val_s in cur_s:
+                                if len(cur_s) <= 1:
+                                    toast = "Keep at least 1 active source"
+                                else:
+                                    cur_s.remove(val_s)
+                                    _set_override(cfg, state, "sources", ",".join(cur_s))
+                                    toast = f"Disabled {val_s}"
+                            else:
+                                cur_s.append(val_s)
+                                _set_override(cfg, state, "sources", ",".join(cur_s))
+                                toast = f"Enabled {val_s}"
+                        elif act_s == "preset":
+                            preset_map = {
+                                "danbooru": "danbooru",
+                                "boorus": "danbooru,yandere,konachan,gelbooru",
+                                "all": "danbooru,yandere,konachan,gelbooru,wallhaven",
+                            }
+                            _set_override(cfg, state, "sources", preset_map.get(val_s, "danbooru"))
+                            toast = f"Sources → {val_s}"
+                        elif act_s == "wp":
+                            _set_override(cfg, state, "wp_sources", val_s)
+                            toast = f"WP sources → {val_s}"
+                        stxt, skb = _build_sources_view(cfg, state)
+                        if msg_id:
+                            _edit_admin_msg(cfg, chat_id, msg_id, stxt, skb)
                     elif data.startswith("cset:"):
                         _, sec, key, val = (data.split(":", 3) + ["", "", ""])[:4]
                         if key == "_pause":
@@ -6557,6 +7019,38 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                                 )
                         except Exception as exc:
                             _send_admin_msg(cfg, chat_id, f"❌ Tag search failed: <code>{html.escape(str(exc)[:200])}</code>")
+                elif cmd in ("/sources", "/source"):
+                    if not args:
+                        stxt, skb = _build_sources_view(cfg, state)
+                        _send_admin_msg(cfg, chat_id, stxt, skb)
+                    else:
+                        sub = args[0].strip().lower()
+                        rest_s = " ".join(args[1:]).strip()
+                        if sub in ("use", "set") and rest_s:
+                            ok, reply = _set_override(cfg, state, "sources", rest_s)
+                            _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                        elif sub == "add" and rest_s:
+                            add_s = parse_sources_list(rest_s)
+                            if not add_s:
+                                _send_admin_msg(cfg, chat_id, f"❌ Unknown source. Valid: <code>{', '.join(VALID_SOURCES)}</code>")
+                            else:
+                                merged = list(dict.fromkeys(list(cfg.sources) + add_s))
+                                ok, reply = _set_override(cfg, state, "sources", ",".join(merged))
+                                _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                        elif sub in ("del", "rm", "remove") and rest_s:
+                            drop = set(parse_sources_list(rest_s))
+                            kept = [s for s in cfg.sources if s not in drop]
+                            if not kept:
+                                _send_admin_msg(cfg, chat_id, "❌ Must keep at least one active source.")
+                            else:
+                                ok, reply = _set_override(cfg, state, "sources", ",".join(kept))
+                                _send_admin_msg(cfg, chat_id, ("🗑 " if ok else "❌ ") + reply)
+                        elif sub in ("wp", "wallpaper") and rest_s:
+                            ok, reply = _set_override(cfg, state, "wp_sources", rest_s)
+                            _send_admin_msg(cfg, chat_id, ("✅ " if ok else "❌ ") + reply)
+                        else:
+                            stxt, skb = _build_sources_view(cfg, state)
+                            _send_admin_msg(cfg, chat_id, stxt, skb)
                 elif cmd == "/focus":
                     if not args:
                         _send_admin_msg(cfg, chat_id, _build_focus_view(cfg, state))
@@ -6965,6 +7459,47 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                     state.set("paused", False)
                     WAKE.set()
                     _send_admin_msg(cfg, chat_id, "▶️ Scheduled posting <b>resumed</b>.")
+                elif cmd in ("/credentials", "/credential"):
+                    if not args:
+                        labels = {
+                            "danbooru_login": "Danbooru login", "danbooru_api_key": "Danbooru API key",
+                            "danbooru_url": "Danbooru URL", "gelbooru_user_id": "Gelbooru user ID",
+                            "gelbooru_api_key": "Gelbooru API key", "gelbooru_url": "Gelbooru URL",
+                            "wallhaven_api_key": "Wallhaven API key", "wallhaven_url": "Wallhaven URL",
+                        }
+                        rows = ["🔐 <b>Source API settings</b>"]
+                        for key, label in labels.items():
+                            value = getattr(cfg, _ADMIN_CREDENTIAL_ATTRIBUTES[key], "")
+                            configured = bool(value)
+                            shown = ("••••" + value[-4:] if configured and "key" in key else ("set" if configured else "not set"))
+                            rows.append(f"• {label}: <code>{html.escape(shown)}</code>")
+                        rows.extend([
+                            "", "Set: <code>/credentials set gelbooru_user_id 12345</code>",
+                            "Set key: <code>/credentials set gelbooru_api_key YOUR_KEY</code>",
+                            "Clear: <code>/credentials clear gelbooru_api_key</code>",
+                            "Supported: <code>danbooru_login</code>, <code>danbooru_api_key</code>, <code>danbooru_url</code>, <code>gelbooru_user_id</code>, <code>gelbooru_api_key</code>, <code>gelbooru_url</code>, <code>wallhaven_api_key</code>, <code>wallhaven_url</code>.",
+                            "Credentials are stored locally in <code>data/admin_credentials.json</code> and excluded from bot backups.",
+                        ])
+                        _send_admin_msg(cfg, chat_id, "\n".join(rows))
+                    elif len(args) >= 2 and args[0].lower() == "clear":
+                        key = args[1].lower()
+                        if key not in _ADMIN_CREDENTIAL_ATTRIBUTES:
+                            _send_admin_msg(cfg, chat_id, "❌ Unknown key. Use <code>/credentials</code> to see supported keys.")
+                        else:
+                            _save_admin_credential(cfg, key, None)
+                            _send_admin_msg(cfg, chat_id, f"✅ Cleared <code>{html.escape(key)}</code>; its environment default is active.")
+                    elif len(args) >= 3 and args[0].lower() == "set":
+                        key = args[1].lower()
+                        value = " ".join(args[2:]).strip()
+                        try:
+                            if key not in _ADMIN_CREDENTIAL_ATTRIBUTES:
+                                raise ValueError("unknown key; use /credentials to see supported keys")
+                            _save_admin_credential(cfg, key, value)
+                            _send_admin_msg(cfg, chat_id, f"✅ Saved <code>{html.escape(key)}</code> locally.")
+                        except ValueError as exc:
+                            _send_admin_msg(cfg, chat_id, f"❌ {html.escape(str(exc))}")
+                    else:
+                        _send_admin_msg(cfg, chat_id, "Usage: <code>/credentials</code>, <code>/credentials set &lt;key&gt; &lt;value&gt;</code>, or <code>/credentials clear &lt;key&gt;</code>")
                 elif cmd == "/set":
                     if not args:
                         cat_lines = [
@@ -7141,9 +7676,10 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                     else:
                         _send_admin_msg(cfg, chat_id, _build_chars_view(state))
                 elif cmd in ("/dryrun", "/preview"):
-                    char_arg, r_plan, cnt_arg = _parse_post_args(args)
+                    src_arg, clean_args = _extract_source_arg(args)
+                    char_arg, r_plan, cnt_arg = _parse_post_args(clean_args)
                     _send_admin_msg(cfg, chat_id, "🧪 Running dry-run preview (nothing will be posted or recorded)...")
-                    _queue_action("dryrun", chat_id, {"char": char_arg, "count": cnt_arg, "rating_plan": r_plan})
+                    _queue_action("dryrun", chat_id, {"char": char_arg, "count": cnt_arg, "rating_plan": r_plan, "source": src_arg})
                 elif cmd == "/pool":
                     try:
                         chars = apply_gender_overrides(cfg, get_characters(cfg))
@@ -7351,20 +7887,24 @@ def _admin_command_loop(cfg: Config, hist: History, state: State, sauce_bot=None
                             f"✅ Post <code>{pid}</code> removed from history blocklist." if removed else f"Post <code>{pid}</code> was not in history."
                         )
                 elif cmd == "/post":
-                    char_arg, r_plan, cnt_arg = _parse_post_args(args)
+                    src_arg, clean_args = _extract_source_arg(args)
+                    char_arg, r_plan, cnt_arg = _parse_post_args(clean_args)
                     r_desc = ""
                     if r_plan:
                         r_desc = " [" + ", ".join(
                             (",".join(rl) if rl else "any") + (f"×{rc}" if rc > 0 else "")
                             for rl, rc in r_plan
                         ) + "]"
-                    label_txt = (f"spotlight for <b>{html.escape(char_arg)}</b>" if char_arg else "normal batch") + html.escape(r_desc)
+                    s_desc = f" from <b>{html.escape(src_arg)}</b>" if src_arg else ""
+                    label_txt = (f"spotlight for <b>{html.escape(char_arg)}</b>" if char_arg else "normal batch") + s_desc + html.escape(r_desc)
                     _send_admin_msg(cfg, chat_id, f"📤 Queued {label_txt}...")
-                    _queue_action("post", chat_id, {"char": char_arg, "count": cnt_arg, "rating_plan": r_plan})
+                    _queue_action("post", chat_id, {"char": char_arg, "count": cnt_arg, "rating_plan": r_plan, "source": src_arg})
                 elif cmd == "/wallpaper":
-                    kind = args[0].lower() if args and args[0].lower() in ("pc", "mobile") else cfg.wp_type
-                    _send_admin_msg(cfg, chat_id, f"🖼 Queued <b>{kind}</b> wallpaper drop...")
-                    _queue_action("wallpaper", chat_id, {"kind": kind})
+                    src_arg, clean_args = _extract_source_arg(args)
+                    kind = clean_args[0].lower() if clean_args and clean_args[0].lower() in ("pc", "mobile") else cfg.wp_type
+                    s_desc = f" from <b>{html.escape(src_arg)}</b>" if src_arg else ""
+                    _send_admin_msg(cfg, chat_id, f"🖼 Queued <b>{kind}</b> wallpaper drop{s_desc}...")
+                    _queue_action("wallpaper", chat_id, {"kind": kind, "source": src_arg})
                 elif cmd == "/official":
                     _send_admin_msg(cfg, chat_id, "✨ Checking HoYoLAB official feed...")
                     _queue_action("official", chat_id)
@@ -7488,7 +8028,8 @@ def _parse_post_args(args: List[str]) -> Tuple[str, Optional[List[Tuple[List[str
 
 
 def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, state: Optional[State] = None,
-                   rating_plan: Optional[List[Tuple[List[str], int]]] = None) -> Tuple[int, str]:
+                   rating_plan: Optional[List[Tuple[List[str], int]]] = None,
+                   source_override: str = "") -> Tuple[int, str]:
     """Post a solo spotlight album for a requested character name or tag."""
     chars = apply_gender_overrides(cfg, get_characters(cfg))
     want = char_query.strip().lower()
@@ -7515,7 +8056,7 @@ def _run_spotlight(cfg: Config, hist: History, char_query: str, count: int = 0, 
         if rating_plan:
             eff_plan = [(rl, rc if rc > 0 else (count or cfg.count)) for rl, rc in rating_plan]
         cfg.bday_message = f"✨ {label} Spotlight"
-        n = run_birthday(cfg, hist, label, info, state=state, kind_label="spotlight", rating_plan=eff_plan)
+        n = run_birthday(cfg, hist, label, info, state=state, kind_label="spotlight", rating_plan=eff_plan, source_override=source_override)
         if n:
             SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
             SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
@@ -7537,6 +8078,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
         try:
             if action == "dryrun":
                 char_q = str(payload.get("char") or "").strip()
+                src_ov = str(payload.get("source") or "").strip()
                 cnt = int(payload.get("count") or 0)
                 r_plan = payload.get("rating_plan")
                 if not isinstance(r_plan, list):
@@ -7549,7 +8091,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         total_picked = 0
                         for rl, rc in r_plan:
                             cfg.ratings = list(rl)
-                            total_picked += run_once(cfg, hist, dry_run=True, state=state, count_override=(rc or want))
+                            total_picked += run_once(cfg, hist, dry_run=True, state=state, count_override=(rc or want), source_override=src_ov)
                         note = f"🧪 Dry-run picked <b>{total_picked}</b> image(s) (see <code>/logs</code> for exact post IDs)."
                     elif char_q:
                         eff_ratings = r_plan[0][0] if r_plan else list(cfg.ratings)
@@ -7559,18 +8101,19 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         label = next((l for l, v in chars.items() if l.lower() == want_low or {default_tag(want_low), _norm_tag(want_low)} & set(v["tags"])), None)
                         qtag = random.choice(chars[label]["tags"]) if label else default_tag(want_low, cfg.series_tags)
                         narrow = f"rating:{','.join(cfg.ratings)}" if (cfg.ratings and any(r in ("q", "e") for r in cfg.ratings)) else ("solo" if "solo" in cfg.require else "")
-                        posts = fetch_random_posts(cfg, qtag, narrow)
+                        d_src = src_ov or random.choice(cfg.sources or ["danbooru"])
+                        posts = fetch_source_posts(cfg, d_src, qtag, narrow)
                         ok_posts = [p for p in posts if post_is_acceptable(cfg, hist, set(), p, {qtag}, state=state) and choose_variant(cfg, p)]
                         lines_d = [
-                            f"• <code>{p['id']}</code> · rating <b>{p.get('rating')}</b> · score <b>{p.get('score')}</b> · {p.get('image_width')}×{p.get('image_height')}"
+                            f"• <code>{p.get('_raw_id') or p['id']}</code> [{html.escape(str(p.get('_source') or d_src))}] · rating <b>{p.get('rating')}</b> · score <b>{p.get('score')}</b> · {p.get('image_width')}×{p.get('image_height')}"
                             for p in ok_posts[:want]
                         ]
                         note = (
-                            f"🧪 <b>Dry-run for {html.escape(label or pretty_name(qtag))}</b> (<code>{html.escape(qtag)}</code>)\n"
+                            f"🧪 <b>Dry-run for {html.escape(label or pretty_name(qtag))}</b> (<code>{html.escape(qtag)}</code> · {html.escape(d_src)})\n"
                             f"Found {len(ok_posts)}/{len(posts)} matching posts:\n" + ("\n".join(lines_d) if lines_d else "<i>(none matched)</i>")
                         )
                     else:
-                        n_dry = run_once(cfg, hist, dry_run=True, state=state, count_override=want)
+                        n_dry = run_once(cfg, hist, dry_run=True, state=state, count_override=want, source_override=src_ov)
                         note = f"🧪 Dry-run picked <b>{n_dry}</b> image(s) (check <code>/logs</code> for picked post IDs)."
                     if chat_id:
                         _send_admin_msg(cfg, chat_id, note)
@@ -7583,6 +8126,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         _send_admin_msg(cfg, chat_id, f"⛔ Daily post limit ({cfg.daily_limit}) reached for today.")
                     continue
                 char_q = str(payload.get("char") or "").strip()
+                src_ov = str(payload.get("source") or "").strip()
                 cnt = int(payload.get("count") or 0)
                 r_plan = payload.get("rating_plan")
                 if not isinstance(r_plan, list):
@@ -7602,7 +8146,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                             ask = min(rc if rc > 0 else cfg.count, left)
                             capped_plan.append((rl, ask))
                             left -= ask
-                    n_sp, msg = _run_spotlight(cfg, hist, char_q, want, state=state, rating_plan=capped_plan)
+                    n_sp, msg = _run_spotlight(cfg, hist, char_q, want, state=state, rating_plan=capped_plan, source_override=src_ov)
                     if n_sp:
                         _bump_daily_posted(state, n_sp)
                         record_analytics(state, "published", n_sp, profile="spotlight")
@@ -7620,7 +8164,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                             if rem_now is not None:
                                 ask = min(ask, rem_now)
                             cfg.ratings = list(rl)
-                            n_seg = run_once(cfg, hist, state=state, count_override=ask)
+                            n_seg = run_once(cfg, hist, state=state, count_override=ask, source_override=src_ov)
                             if n_seg:
                                 total_sent += n_seg
                                 SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n_seg
@@ -7633,7 +8177,7 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                     if chat_id:
                         _send_admin_msg(cfg, chat_id, f"✅ Posted <b>{total_sent}</b> image(s)." if total_sent else "⚠️ Nothing new to post.")
                 else:
-                    n = run_once(cfg, hist, state=state, count_override=want)
+                    n = run_once(cfg, hist, state=state, count_override=want, source_override=src_ov)
                     if n:
                         SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
                         SESSION_STATS["batches"] = int(SESSION_STATS["batches"]) + 1
@@ -7649,10 +8193,11 @@ def _drain_admin_actions(cfg: Config, hist: History, state: State, last_update_c
                         _send_admin_msg(cfg, chat_id, f"⛔ Daily post limit ({cfg.daily_limit}) reached for today.")
                     continue
                 kind = str(payload.get("kind") or cfg.wp_type)
+                src_ov = str(payload.get("source") or "").strip()
                 ask = min(cfg.wp_count, rem_day) if rem_day is not None else cfg.wp_count
                 SESSION_STATS["busy"] = f"{kind} wallpaper..."
                 chars = apply_gender_overrides(cfg, get_characters(cfg))
-                n = run_wallpaper(cfg, hist, chars, kind, count_override=ask, state=state)
+                n = run_wallpaper(cfg, hist, chars, kind, count_override=ask, state=state, source_override=src_ov)
                 if n:
                     SESSION_STATS["sent"] = int(SESSION_STATS["sent"]) + n
                     _bump_daily_posted(state, n)
@@ -7806,9 +8351,7 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
         except Exception as exc:
             log(f"[ERROR] could not initialize reverse image search: {exc}")
     if (cfg.admin_ids or sauce_bot is not None) and state is not None:
-        threading.Thread(
-            target=_admin_command_loop, args=(cfg, hist, state, sauce_bot), daemon=True
-        ).start()
+        threading.Thread(target=_admin_command_loop, args=(cfg, hist, state, sauce_bot), daemon=True).start()
     next_run = time.time()
     SESSION_STATS["next_run"] = next_run
     log(f"[INFO] loop started: {cfg.count} image(s) every {cfg.interval} min")
