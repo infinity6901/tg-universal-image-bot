@@ -3002,7 +3002,45 @@ def _fetch_moebooru_posts(cfg: Config, source: str, char_tag: str, narrow: str =
     return out
 
 
-def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[dict]:
+_GEL_MAX_TAGS = 12                      # keep URLs short and queries simple
+_GEL_TAG_OK = re.compile(r"^[\w()'.!:+-]{1,60}$")
+_FEMALE_GENDER = ("1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls")
+_MALE_GENDER = ("1boy", "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple_boys")
+
+
+def _gelbooru_server_filters(pfilters: Optional[dict], batch_gender: str, have: List[str]) -> List[str]:
+    """Extra Gelbooru query tags (unlike Danbooru free accounts it accepts many): required tags, wrong-gender
+    and excluded tags as -tag, and a minimum score. Local filtering still runs as a safety net."""
+    if not pfilters:
+        return []
+    out: List[str] = []
+    seen = {t.lower().lstrip("-") for t in have}
+
+    def add(tok: str) -> None:
+        bare = tok.lstrip("-").lower()
+        if bare in seen or len(have) + len(out) >= _GEL_MAX_TAGS - 1:   # -1 leaves room for sort:random
+            return
+        seen.add(bare)
+        out.append(tok)
+
+    for t in sorted(pfilters.get("require") or ()):
+        if _GEL_TAG_OK.match(t):
+            add(t)
+    if batch_gender in ("female", "male"):
+        for t in (_MALE_GENDER if batch_gender == "female" else _FEMALE_GENDER)[:1] + \
+                 (("multiple_boys",) if batch_gender == "female" else ("multiple_girls",)):
+            add("-" + t)
+    min_score = int(pfilters.get("min_score") or 0)
+    if min_score > 0:
+        add(f"score:>={min_score}")
+    for t in sorted(pfilters.get("exclude") or ())[:8]:
+        if _GEL_TAG_OK.match(t):
+            add("-" + t)
+    return out
+
+
+def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "",
+                          pfilters: Optional[dict] = None, batch_gender: str = "") -> List[dict]:
     """Fetch random posts from Gelbooru DAPI JSON and normalize to Danbooru shape."""
     base = cfg.gelbooru_url
     tags_parts = [char_tag.strip()] if char_tag.strip() else []
@@ -3011,6 +3049,7 @@ def _fetch_gelbooru_posts(cfg: Config, char_tag: str, narrow: str = "") -> List[
     if cfg.ratings and len(cfg.ratings) == 1:
         r_map = {"g": "general", "s": "sensitive", "q": "questionable", "e": "explicit"}
         tags_parts.append(f"rating:{r_map.get(cfg.ratings[0], 'general')}")
+    tags_parts.extend(_gelbooru_server_filters(pfilters, batch_gender, " ".join(tags_parts).split()))
     tags_parts.append("sort:random")
     params: Dict[str, str] = {
         "page": "dapi", "s": "post", "q": "index", "json": "1",
@@ -3128,7 +3167,8 @@ _DAN_REFUSED: Dict[str, float] = {}       # tag -> time until which Danbooru is 
 _DAN_REFUSED_TTL = 6 * 3600
 
 
-def fetch_source_posts(cfg: Config, source: str, query_tag: str, narrow: str = "", wp_kind: str = "") -> List[dict]:
+def fetch_source_posts(cfg: Config, source: str, query_tag: str, narrow: str = "", wp_kind: str = "",
+                       pfilters: Optional[dict] = None, batch_gender: str = "") -> List[dict]:
     src_name = _norm_source(source) or "danbooru"
     if src_name != "wallhaven" and ("," in query_tag or "+" in query_tag):
         query_tag = " ".join(_norm_tag(t) for t in re.split(r"[,+]", query_tag) if t.strip())
@@ -3149,7 +3189,7 @@ def fetch_source_posts(cfg: Config, source: str, query_tag: str, narrow: str = "
     if src_name in ("yandere", "konachan"):
         return _fetch_moebooru_posts(cfg, src_name, query_tag, narrow)
     if src_name == "gelbooru":
-        return _fetch_gelbooru_posts(cfg, query_tag, narrow)
+        return _fetch_gelbooru_posts(cfg, query_tag, narrow, pfilters, batch_gender)
     if src_name == "wallhaven":
         return _fetch_wallhaven_posts(cfg, query_tag, wp_kind=wp_kind)
     return []
@@ -3663,7 +3703,7 @@ def _pick_from_active_sources(
     for index, source in enumerate(order):
         source_query = query_tag
         try:
-            posts = fetch_source_posts(cfg, source, source_query, narrow)
+            posts = fetch_source_posts(cfg, source, source_query, narrow, pfilters=pfilters, batch_gender=batch_gender)
         except Exception as exc:
             log(f"[WARN] source {source} failed for '{source_query}': {exc}")
             if index + 1 < len(order):
@@ -3768,7 +3808,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     else ("female_batch_has_male", "female_batch_not_female")
                 for source_index, source in enumerate(source_order):
                     try:
-                        posts = fetch_source_posts(cfg, source, qtag, narrow=g_narrow)
+                        posts = fetch_source_posts(cfg, source, qtag, narrow=g_narrow, pfilters=pfilters, batch_gender=gender)
                     except Exception as exc:
                         log(f"[WARN] source {source} failed for '{qtag}': {exc}")
                         if source_index + 1 < len(source_order):
