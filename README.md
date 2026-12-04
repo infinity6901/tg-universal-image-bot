@@ -53,7 +53,7 @@ The script is self-contained. It does not need `requirements.txt`.
    python universal_danbooru_bot.py --loop
    ```
 
-The script loads `.env` from the same directory as the Python file. Existing process environment variables normally take precedence. `TZ` is the exception: a `TZ` value in `.env` overrides an injected environment value because some hosting providers set `TZ=UTC` automatically.
+The script loads `.env` from the same directory as the Python file. Existing process environment variables normally take precedence. The default timezone is `Asia/Kolkata`; it is used when `TZ` is unset or is plain `UTC`. `TZ` is the exception to the precedence rule: a `TZ` value in `.env` overrides an injected environment value because some hosting providers set `TZ=UTC` automatically.
 
 ## Telegram setup
 

@@ -3261,74 +3261,84 @@ def post_is_acceptable(cfg: Config, hist: History, claimed: Set[int], post: dict
                        own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
                        state: Optional[State] = None, series_check: bool = False,
                        batch_gender: str = "", used_tags: Optional[Set[str]] = None,
-                       required_series: Optional[List[str]] = None) -> bool:
+                       required_series: Optional[List[str]] = None,
+                       rej: Optional[Dict[str, int]] = None) -> bool:
+    def no(reason: str) -> bool:
+        if rej is not None:
+            rej[reason] = rej.get(reason, 0) + 1
+        return False
+
     pid = int(post.get("id") or 0)
     md5 = str(post.get("md5") or "").strip().lower()
     if not pid or pid in claimed or hist.seen(pid, md5):
-        return False
+        return no("already_seen")
     if state is not None:
         unc_pids, unc_md5s = ContentQueue(state).uncertain_post_keys()
         if pid in unc_pids or (md5 and md5 in unc_md5s):
-            return False
+            return no("uncertain_delivery")
     ratings = pfilters["ratings"] if pfilters else cfg.ratings
     min_score = int(pfilters["min_score"]) if pfilters else cfg.min_score
     req = pfilters["require"] if pfilters else cfg.require
     excl = pfilters["exclude"] if pfilters else cfg.exclude
     excl_artists = pfilters.get("excluded_artists") if pfilters else None
     if ratings and post.get("rating") not in ratings:
-        return False
+        return no("rating")
     if int(post.get("score") or 0) < min_score:
-        return False
+        return no("score")
     if excl_artists:
         artists = {a.lower() for a in str(post.get("tag_string_artist") or "").split()}
         if artists & excl_artists:
-            return False
+            return no("excluded_artist")
     tags = set(str(post.get("tag_string") or "").lower().split())
     if str(post.get("_source") or "danbooru") != "wallhaven":
         need_series = list(required_series or []) or (list(cfg.series_tags) if series_check and series_enforced(cfg) else [])
         post_cps = str(post.get("tag_string_copyright") or "").lower().split()
         if need_series and not copyright_matches(post_cps, need_series):
-            return False                                  # a character from another franchise
+            return no("other_franchise")                                  # a character from another franchise
         if required_series and any(
             not copyright_matches([c], list(required_series) + ["original"]) for c in post_cps
         ):
-            return False                                  # crossover / collage with other franchises
+            return no("crossover")                                  # crossover / collage with other franchises
     is_wallhaven = str(post.get("_source") or "") == "wallhaven"
     if batch_gender in ("female", "male") and not is_wallhaven:
         female_tags = {"1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls"}
         male_tags = {"1boy", "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple_boys"}
         if batch_gender == "female":
             if tags & male_tags:
-                return False    # never mix male characters into a female album
+                return no("female_batch_has_male")    # never mix male characters into a female album
             if own_tags is None and not (tags & female_tags):
-                return False    # tag/mixed mode must be explicitly female
+                return no("female_batch_not_female")    # tag/mixed mode must be explicitly female
         elif batch_gender == "male":
             if tags & female_tags:
-                return False    # never mix female characters into a male album
+                return no("male_batch_has_female")    # never mix female characters into a male album
             if own_tags is None and not (tags & male_tags):
-                return False    # tag/mixed mode must be explicitly male
+                return no("male_batch_not_male")    # tag/mixed mode must be explicitly male
     if cfg.mascots and own_tags and all(is_mascot_tag(cfg, t) for t in own_tags):
         post_chars = set(str(post.get("tag_string_character") or "").lower().split())
         non_mascots = {c for c in post_chars if not is_mascot_tag(cfg, c)}
         if len(non_mascots) > 1:
-            return False        # found via a mascot, but several real characters share it: can't tell who it is of
+            return no("mascot_multi_chars")        # found via a mascot, but several real characters share it: can't tell who it is of
         if used_tags and (non_mascots & used_tags):
-            return False        # real character already used in this batch
+            return no("mascot_char_used")        # real character already used in this batch
         if batch_gender == "female" and ("1girl" not in tags or "1boy" in tags):
-            return False        # keep male/non-female mascot posts out of female batches
+            return no("mascot_not_female")        # keep male/non-female mascot posts out of female batches
         if batch_gender == "male" and ("1boy" not in tags or "1girl" in tags):
-            return False        # keep female/non-male mascot posts out of male batches
+            return no("mascot_not_male")        # keep female/non-male mascot posts out of male batches
     if cfg.strict_char and own_tags:
         chars_in_post = set(str(post.get("tag_string_character") or "").lower().split())
         extra = {c for c in chars_in_post - own_tags if not is_mascot_tag(cfg, c)}
         if cfg.mascots and all(is_mascot_tag(cfg, t) for t in own_tags):
             if len(extra) > 1:
-                return False                              # mascot search: at most one real character (it gets the credit)
+                return no("strict_other_char")                              # mascot search: at most one real character (it gets the credit)
         elif extra:
-            return False                                  # another character is tagged in this post
+            return no("strict_other_char")                                  # another character is tagged in this post
+    if excl & tags:
+        return no("excluded_tag")
     if str(post.get("_source") or "") == "wallhaven":
-        return not (excl & tags)  # Wallhaven search JSON omits booru tags like 'solo'
-    return req <= tags and not (excl & tags)
+        return True               # Wallhaven search JSON omits booru tags like 'solo'
+    if not req <= tags:
+        return no("missing_required_tag")
+    return True
 
 
 class Picked:
@@ -3553,6 +3563,13 @@ def order_posts(
     return sorted(posts, key=key, reverse=True)
 
 
+_LAST_REJECTS: Dict[str, str] = {"text": ""}     # why the most recent _pick_from found nothing (for log lines)
+
+
+def _no_pick_note() -> str:
+    return f" ({_LAST_REJECTS['text']})" if _LAST_REJECTS.get("text") else ""
+
+
 def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                tmp_root: Path, label: str, tag: str = "",
                own_tags: Optional[Set[str]] = None, pfilters: Optional[dict] = None,
@@ -3561,13 +3578,16 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
                batch_gender: str = "", used_tags: Optional[Set[str]] = None,
                required_series: Optional[List[str]] = None) -> Optional[Picked]:
     pref_artists = pfilters.get("preferred_artists") if pfilters else None
+    rej: Dict[str, int] = {}
+    _LAST_REJECTS["text"] = f"fetched {len(posts)}" if posts else "source returned 0 posts"
     for post in order_posts(cfg, posts, recent_artists=recent_artists, preferred_artists=pref_artists):
         if not post_is_acceptable(cfg, hist, claimed, post, own_tags, pfilters=pfilters, state=state,
                                   series_check=series_check, batch_gender=batch_gender, used_tags=used_tags,
-                                  required_series=required_series):
+                                  required_series=required_series, rej=rej):
             continue
         variant = choose_variant(cfg, post, pfilters=pfilters)
         if not variant:
+            rej["unusable_file_or_aspect"] = rej.get("unusable_file_or_aspect", 0) + 1
             continue
         url, ext = variant
         dest = tmp_root / f"{int(post['id'])}.{ext}"
@@ -3575,14 +3595,19 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
             download_file(cfg, url, dest, cfg.max_bytes)
         except TooBig as exc:
             log(f"[SKIP] post {shown_post_id(post)} too large ({exc})")
+            rej["too_large"] = rej.get("too_large", 0) + 1
             continue
         except Exception as exc:
             log(f"[WARN] post {shown_post_id(post)}: {exc}")
+            rej["download_failed"] = rej.get("download_failed", 0) + 1
             continue
         claimed.add(int(post["id"]))
         source = str(post.get("_source") or "danbooru")
         log(f"[PICK] {label} -> post {shown_post_id(post)} via {source} ({dest.stat().st_size // 1024} KB)")
         return Picked(post, label, dest, ext, tag)
+    if rej:
+        top = ", ".join(f"{k} {v}" for k, v in sorted(rej.items(), key=lambda kv: -kv[1]))
+        _LAST_REJECTS["text"] = f"fetched {len(posts)}; rejected: {top}"
     return None
 
 
@@ -3615,7 +3640,7 @@ def _pick_from_active_sources(
         if item:
             return item
         suffix = _TRY_ANOTHER if index + 1 < len(order) else ""
-        log(f"[INFO] source {source} had no acceptable post for '{source_query}'{suffix}")
+        log(f"[INFO] source {source} had no acceptable post for '{source_query}'{_no_pick_note()}{suffix}")
         if index + 1 < len(order):
             time.sleep(0.5)
     return None
@@ -3722,7 +3747,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                     if len(picked) >= cfg.count:
                         break
                     if len(picked) == before:
-                        log(f"[INFO] source {source} had no acceptable post for '{qtag}'"
+                        log(f"[INFO] source {source} had no acceptable post for '{qtag}'{_no_pick_note()}"
                             + (_TRY_ANOTHER if source_index + 1 < len(source_order) else ""))
                     if source_index + 1 < len(source_order):
                         time.sleep(0.5)
@@ -4214,7 +4239,7 @@ def run_birthday(cfg: Config, hist: History, label: str, info: dict, state: Opti
                     if len(picked) >= seg_target:
                         break
                     if len(picked) == before:
-                        log(f"[INFO] source {source} had no acceptable post for '{source_tag}'"
+                        log(f"[INFO] source {source} had no acceptable post for '{source_tag}'{_no_pick_note()}"
                             + (_TRY_ANOTHER if source_index + 1 < len(source_order) else ""))
                     if source_index + 1 < len(source_order):
                         time.sleep(0.5)
@@ -9033,8 +9058,37 @@ def run_loop(cfg: Config, hist: History, state: Optional[State] = None) -> None:
                 run_extras(cfg, hist, state, tick=True)
 
 
+_UTC_NAMES = ("", "UTC", "GMT", "UCT", "ETC/UTC", "ETC/GMT", "Z")
+DEFAULT_TZ = "Asia/Kolkata"
+
+
+def apply_default_timezone(env_path: Path) -> None:
+    """Default to India time. An explicit TZ in .env always wins; a real TZ other than UTC (hosts inject
+    TZ=UTC everywhere) is kept; plain UTC/unset becomes Asia/Kolkata, with a fixed-offset fallback."""
+    in_file = ""
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"\s*(?:export\s+)?TZ\s*=\s*(.*)$", line)
+            if m:
+                in_file = m.group(1).split(" #")[0].strip().strip("\"'")
+    except OSError:
+        pass
+    if in_file:
+        return                                        # chosen explicitly in .env (already applied by load_env_file)
+    if os.environ.get("TZ", "").strip().upper() not in _UTC_NAMES:
+        return                                        # the host supplied a real timezone
+    os.environ["TZ"] = DEFAULT_TZ
+    if hasattr(time, "tzset"):
+        time.tzset()
+        if time.timezone == 0 and not time.daylight:  # no tz database on this server
+            os.environ["TZ"] = "IST-5:30"
+            time.tzset()
+
+
 def main() -> int:
-    load_env_file(Path(__file__).resolve().parent / ".env")
+    env_path = Path(__file__).resolve().parent / ".env"
+    load_env_file(env_path)
+    apply_default_timezone(env_path)
     if hasattr(time, "tzset"):
         time.tzset()                                  # pick up TZ=... that came from the .env file
     if _env_on("SELF_UPDATE") and not os.environ.get("_DTG_RESTARTED"):
@@ -9059,7 +9113,7 @@ def main() -> int:
     tzname = os.environ.get("TZ", "")
     log(f"[INFO] timezone: {time.strftime('%Z (UTC%z)')}" + (f"  [TZ={tzname}]" if tzname else ""))
     if tzname and time.timezone == 0 and not time.daylight and \
-            tzname.upper() not in ("UTC", "GMT", "UCT", "ETC/UTC", "ETC/GMT", "Z"):
+            tzname.upper() not in _UTC_NAMES:
         log(f"[WARN] TZ={tzname} had no effect (no timezone database on this server?). "
             "Use a fixed-offset form instead, e.g. TZ=IST-5:30 for India (the sign is reversed: UTC+5:30 = -5:30).")
     def _stop(*_args) -> None:
