@@ -3567,6 +3567,36 @@ def order_posts(
     return sorted(posts, key=key, reverse=True)
 
 
+# A source that keeps coming up empty for a tag is skipped for a while (saves traffic on capped hosts).
+_SRC_MISSES: Dict[Tuple[str, str], List[float]] = {}      # (source, tag) -> [consecutive misses, skip until]
+_SRC_MISS_LIMIT = 3
+_SRC_SKIP_SECS = 3 * 3600
+
+
+def _order_for_tag(tag: str, order: List[str]) -> List[str]:
+    now = time.time()
+    keep = [s_ for s_ in order if _SRC_MISSES.get((s_, tag), [0, 0.0])[1] <= now]
+    return keep or order                                  # never skip every source
+
+
+def _note_source_result(tag: str, source: str, hit: bool) -> None:
+    key = (source, tag)
+    if hit:
+        _SRC_MISSES.pop(key, None)
+        return
+    fetched = int(_LAST_REJECT_STATS.get("_fetched", 0))
+    wrong_gender = sum(int(_LAST_REJECT_STATS.get(k, 0)) for k in (
+        "male_batch_has_female", "male_batch_not_male", "female_batch_has_male", "female_batch_not_female"))
+    if fetched and wrong_gender * 2 >= fetched:
+        return                                            # a gender mismatch is batch-specific, not the source's fault
+    rec = _SRC_MISSES.setdefault(key, [0, 0.0])
+    rec[0] += 1
+    if rec[0] >= _SRC_MISS_LIMIT:
+        rec[0], rec[1] = 0, time.time() + _SRC_SKIP_SECS
+        log(f"[INFO] {source} gave nothing usable for '{tag}' {_SRC_MISS_LIMIT} times in a row; "
+            f"skipping it for that tag for {_SRC_SKIP_SECS // 3600}h")
+
+
 _LAST_REJECT_STATS: Dict[str, int] = {}          # reason -> count (plus "_fetched") of the most recent empty _pick_from
 _LAST_REJECTS: Dict[str, str] = {"text": ""}     # why the most recent _pick_from found nothing (for log lines)
 
@@ -3629,7 +3659,7 @@ def _pick_from_active_sources(
     required_series: Optional[List[str]] = None,
 ) -> Optional[Picked]:
     """Try each active source until one yields a downloadable post that passes local filters."""
-    order = _source_fallback_order(sources) or ["danbooru"]
+    order = _order_for_tag(query_tag, _source_fallback_order(sources) or ["danbooru"])
     for index, source in enumerate(order):
         source_query = query_tag
         try:
@@ -3645,6 +3675,7 @@ def _pick_from_active_sources(
             series_check=series_check, batch_gender=batch_gender, used_tags=used_tags,
             required_series=required_series,
         )
+        _note_source_result(source_query, source, bool(item))
         if item:
             return item
         suffix = _TRY_ANOTHER if index + 1 < len(order) else ""
@@ -3731,7 +3762,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 qtag = random.choice(search_tags)
                 ctag = qtag.split()[0]
                 lbl = pretty_name(ctag)
-                source_order = _source_fallback_order(active_sources) or ["danbooru"]
+                source_order = _order_for_tag(qtag, _source_fallback_order(active_sources) or ["danbooru"])
                 seen_posts = opposite = 0                  # across sources: how many posts, how many of the wrong gender
                 opp_keys = ("male_batch_has_female", "male_batch_not_male") if gender == "male" \
                     else ("female_batch_has_male", "female_batch_not_female")
@@ -3758,6 +3789,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                         reattribute_mascot(cfg, item)
                         recent_artists.update(str(item.post.get("tag_string_artist") or "").lower().split())
                         picked.append(item)
+                    _note_source_result(qtag, source, len(picked) > before)
                     if len(picked) >= cfg.count:
                         break
                     if len(picked) == before:

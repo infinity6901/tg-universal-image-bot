@@ -93,6 +93,7 @@ Keep `.env` private. It contains the bot token and may contain a GitHub token. T
 - `FAVORITES` uses comma-separated names with optional weights, such as `furina=3, xiao=1`. Favorites are a boost, not a restriction.
 - `GENDER=random` chooses one gender for an entire batch; `female`, `male`, or `any` control selection directly. Use `GENDER_OVERRIDES` to correct guesses.
 - With more than one source in `SOURCES`, a character tag that Danbooru can't count or search (paywalled or restricted for your account) is validated, gendered and posted through the next source instead of being dropped. Danbooru is then skipped for that tag for six hours.
+- To save traffic, a source that returns nothing usable for a tag three times in a row is skipped for that tag for three hours (in memory; a restart resets it). Gender mismatches don't count against a source.
 - `MASCOT_TAGS` identifies non-human mascot characters such as `pochita`. Matching roster entries are classified as mascots and excluded from female/male gender balancing. In the admin DM, `/mascot add`, `/mascot del`, and `/mascot clear` manage live mascot overrides.
 
 The bot tracks sent post IDs and MD5 hashes in `data/history.json`, preventing repeat posts while the history is retained. `MAX_HISTORY` controls its capacity.
