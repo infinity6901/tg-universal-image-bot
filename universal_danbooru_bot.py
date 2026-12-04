@@ -2419,6 +2419,25 @@ def _count_posts(cfg: Config, tags: str) -> int:
     return int(c.get("posts", 0)) if isinstance(c, dict) else int(c or 0)
 
 
+def _probe_other_sources(cfg: Config, tag: str) -> Optional[Tuple[int, int, int]]:
+    """(posts, girls, boys) from a sample of 40 posts on the first non-Danbooru source that has the tag.
+    Used when Danbooru can't count or search a tag (paywalled/restricted). None if no other source answers."""
+    for src in _source_fallback_order(list(cfg.sources)):
+        if src in ("danbooru", "wallhaven"):
+            continue
+        try:
+            rows = fetch_source_posts(cfg, src, tag)
+        except Exception as exc:
+            log(f"[WARN] probe of '{tag}' on {src} failed: {exc}")
+            continue
+        if not rows:
+            continue
+        girls = sum(1 for r in rows if "1girl" in str(r.get("tag_string") or "").split())
+        boys = sum(1 for r in rows if "1boy" in str(r.get("tag_string") or "").split())
+        return len(rows), girls, boys
+    return None
+
+
 def _fallback_groups() -> Dict[str, dict]:
     return {pretty_name(t): {"tags": [t], "gender": "unknown"} for t in FALLBACK_TAGS}
 
@@ -2559,6 +2578,18 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
             return {lbl: {"tags": ts, "gender": "unknown"} for lbl, ts in groups.items()}
         return _fallback_groups()
 
+    probed: Dict[str, Tuple[int, int, int]] = {}
+    if any(s_ != "danbooru" and s_ != "wallhaven" for s_ in cfg.sources):
+        missing = [t for t in all_tags if counts.get(t, 0) < cfg.min_posts][:30]
+        for t in missing:                                 # Danbooru has no usable count: ask another source
+            res = _probe_other_sources(cfg, t)
+            if res and res[0] >= 20:
+                probed[t] = res
+                counts[t] = max(counts.get(t, 0), cfg.min_posts)
+            time.sleep(0.5)
+        if probed:
+            log(f"[INFO] {len(probed)} tag(s) Danbooru could not count were validated on other sources")
+
     chars: Dict[str, dict] = {}
     dropped: List[str] = []
     for label, tags in groups.items():
@@ -2581,15 +2612,22 @@ def get_characters(cfg: Config) -> Dict[str, dict]:
         if fails >= 3:
             break
         top = max(info["tags"], key=lambda t: counts.get(t, 0))
+        girls = boys = 0
         try:
-            girls = _count_posts(cfg, f"{top} 1girl")
-            boys = _count_posts(cfg, f"{top} 1boy")
-            if girls or boys:
-                info["gender"] = "male" if boys > girls else "female"
+            if top not in probed:
+                girls = _count_posts(cfg, f"{top} 1girl")
+                boys = _count_posts(cfg, f"{top} 1boy")
             fails = 0
         except Exception as exc:
             fails += 1
             log(f"[WARN] gender lookup failed for {top}: {exc}")
+        if not (girls or boys) and any(x not in ("danbooru", "wallhaven") for x in cfg.sources):
+            res = probed.get(top) or _probe_other_sources(cfg, top)     # Danbooru can't tell: sample another source
+            if res:
+                _, girls, boys = res
+                fails = 0
+        if girls or boys:
+            info["gender"] = "male" if boys > girls else "female"
         time.sleep(0.25)
     unknown = sum(1 for v in chars.values() if v["gender"] == "unknown")
     try:
@@ -3086,12 +3124,24 @@ def _fetch_wallhaven_posts(cfg: Config, query_tag: str, wp_kind: str = "") -> Li
     return out
 
 
+_DAN_REFUSED: Dict[str, float] = {}       # tag -> time until which Danbooru is skipped (it refused the search)
+_DAN_REFUSED_TTL = 6 * 3600
+
+
 def fetch_source_posts(cfg: Config, source: str, query_tag: str, narrow: str = "", wp_kind: str = "") -> List[dict]:
     src_name = _norm_source(source) or "danbooru"
     if src_name != "wallhaven" and ("," in query_tag or "+" in query_tag):
         query_tag = " ".join(_norm_tag(t) for t in re.split(r"[,+]", query_tag) if t.strip())
     if src_name == "danbooru":
-        rows = fetch_random_posts(cfg, query_tag, narrow)
+        if _DAN_REFUSED.get(query_tag, 0) > time.time():
+            return []                                      # refused earlier: go straight to the next source
+        try:
+            rows = fetch_random_posts(cfg, query_tag, narrow)
+        except DanbooruHTTPError as exc:
+            if exc.code in (401, 403, 422):                # paywalled / restricted search for this account
+                _DAN_REFUSED[query_tag] = time.time() + _DAN_REFUSED_TTL
+                log(f"[INFO] Danbooru refuses '{query_tag}' (HTTP {exc.code}); using other sources for it for a while")
+            raise
         for r in rows:
             r.setdefault("_source", "danbooru")
             r.setdefault("_post_url", f"{cfg.danbooru}/posts/{int(r.get('id') or 0)}")
