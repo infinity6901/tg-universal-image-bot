@@ -3435,19 +3435,90 @@ def _pick_tag_batch_gender(cfg: Config, pfilters: dict, state: Optional[State] =
     return chosen
 
 
-def _apply_post_character_label(cfg: Config, item: "Picked", fallback_tag: str) -> None:
-    """Label a tag/series-picked post with its actual character tag (or fallback tag), never #Default."""
+_TAG_CAT_CACHE: Dict[str, int] = {}       # tag name -> category (0=gen, 1=artist, 3=copyright, 4=character, 5=meta)
+_TAG_CAT_CACHE_MAX = 5000
+
+
+def _enrich_post_tag_categories(cfg: Config, post: dict) -> None:
+    """Classify flat tag_string from Gelbooru/Konachan/Yande.re into character/copyright/artist tags."""
+    if str(post.get("tag_string_character") or "").strip() and str(post.get("tag_string_copyright") or "").strip():
+        return
+    raw_tags = [t.strip().lower() for t in str(post.get("tag_string") or "").split() if t.strip()]
+    if not raw_tags:
+        return
+    uniq_tags = list(dict.fromkeys(raw_tags))
+    unknown = [t for t in uniq_tags if t not in _TAG_CAT_CACHE]
+    if unknown:
+        if len(_TAG_CAT_CACHE) > _TAG_CAT_CACHE_MAX:
+            _TAG_CAT_CACHE.clear()
+        found_on_dan: Set[str] = set()
+        for i in range(0, len(unknown), 60):
+            chunk = unknown[i:i + 60]
+            try:
+                rows = dan_get_json(cfg, _EP_TAGS, {
+                    _Q_NAME_COMMA: ",".join(chunk), "limit": "100", "only": "name,category",
+                })
+                for r in rows if isinstance(rows, list) else []:
+                    if isinstance(r, dict) and r.get("name"):
+                        nm = str(r["name"]).strip().lower()
+                        _TAG_CAT_CACHE[nm] = int(r.get("category") or 0)
+                        found_on_dan.add(nm)
+            except Exception as exc:
+                log(f"[WARN] tag category lookup failed: {exc}")
+                break
+        still_unknown = [t for t in unknown if t not in found_on_dan]
+        if still_unknown and str(post.get("_source") or "") == "gelbooru":
+            for i in range(0, len(still_unknown), 40):
+                chunk = still_unknown[i:i + 40]
+                params: Dict[str, str] = {
+                    "page": "dapi", "s": "tag", "q": "index", "json": "1",
+                    "names": " ".join(chunk),
+                }
+                if cfg.gelbooru_user_id and cfg.gelbooru_api_key:
+                    params["user_id"] = cfg.gelbooru_user_id
+                    params["api_key"] = cfg.gelbooru_api_key
+                try:
+                    data = _http_get_json(
+                        f"{cfg.gelbooru_url}/index.php?{urllib.parse.urlencode(params)}",
+                        {"User-Agent": UA, "Accept": _ACCEPT_JSON, "Referer": cfg.gelbooru_url + "/"},
+                    )
+                    rows = data.get("tag", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                    if isinstance(rows, dict):
+                        rows = [rows]
+                    for r in rows if isinstance(rows, list) else []:
+                        if isinstance(r, dict) and r.get("name"):
+                            nm = str(r["name"]).strip().lower()
+                            _TAG_CAT_CACHE[nm] = int(r.get("type") if r.get("type") is not None else (r.get("category") or 0))
+                except Exception:
+                    break
+        for t in unknown:
+            _TAG_CAT_CACHE.setdefault(t, 0)
+
+    chars = [t for t in uniq_tags if _TAG_CAT_CACHE.get(t) == 4]
+    cps = [t for t in uniq_tags if _TAG_CAT_CACHE.get(t) == 3]
+    arts = [t for t in uniq_tags if _TAG_CAT_CACHE.get(t) == 1]
+    if chars and not str(post.get("tag_string_character") or "").strip():
+        post["tag_string_character"] = " ".join(chars)
+    if cps:
+        existing_cps = str(post.get("tag_string_copyright") or "").split()
+        merged_cps = list(dict.fromkeys(existing_cps + cps))
+        post["tag_string_copyright"] = " ".join(merged_cps)
+    if arts and not str(post.get("tag_string_artist") or "").strip():
+        post["tag_string_artist"] = " ".join(arts)
+
+
+def _apply_post_character_label(cfg: Config, item: "Picked", fallback_tag: str = "") -> None:
+    """Label a tag/series-picked post with its actual character(s) and series—never the focus search tag."""
+    _enrich_post_tag_categories(cfg, item.post)
     post_chars = str(item.post.get("tag_string_character") or "").split()
     if post_chars:
         non_mascots = [c for c in post_chars if not is_mascot_tag(cfg, c)]
-        chosen_c = non_mascots[0] if non_mascots else post_chars[0]
-        item.tag = chosen_c
-        item.char_tag = pretty_name(chosen_c)
+        chosen_list = non_mascots if non_mascots else post_chars
+        item.tag = chosen_list[0]
+        item.char_tag = " + ".join(pretty_name(c) for c in chosen_list[:3])
     else:
-        fb = (fallback_tag or "").strip()
-        if fb:
-            item.tag = fb
-            item.char_tag = pretty_name(fb)
+        item.tag = ""
+        item.char_tag = ""
 
 
 def reattribute_mascot(cfg: Config, item: "Picked") -> None:
@@ -3488,7 +3559,9 @@ def item_series_hashtag(it: "Picked", cfg: Optional[Config] = None) -> str:
         return tag
     copyrights = str(it.post.get("tag_string_copyright") or "").split()
     if copyrights:
-        return "#" + re.sub(_NONWORD_RE, "_", copyrights[0]).strip("_").lower()
+        real_cps = [c for c in copyrights if c.lower() != "original"]
+        chosen_cp = real_cps[0] if real_cps else copyrights[0]
+        return "#" + re.sub(_NONWORD_RE, "_", chosen_cp).strip("_").lower()
     if cfg is not None and cfg.bot_preset == "genshin" and it.char_tag.lower() in GENSHIN_LOWER:
         return "#genshin_impact"
     return ""
@@ -4206,6 +4279,8 @@ def run_wallpaper(cfg: Config, hist: History, chars: Dict[str, dict], kind: str,
                     used.add(label)
                     log(f"[WALLPAPER] {label} -> post {shown_post_id(post)} via {wp_source} ({dest.stat().st_size // 1024} KB)")
                     item = Picked(post, label, dest, ext, tag)
+                    if not chars or cfg.bot_preset in ("tags", "all"):
+                        _apply_post_character_label(cfg, item)
                     reattribute_mascot(cfg, item)
                     item.preview_path = preview
                     picked.append(item)
@@ -9261,4 +9336,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
