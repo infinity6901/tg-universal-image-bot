@@ -3356,6 +3356,10 @@ class Picked:
         return str(self.post.get("md5") or "")
 
 
+_GENDER_TAGS = {"1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple_girls",
+                "1boy", "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple_boys"}
+
+
 def _pick_tag_batch_gender(cfg: Config, pfilters: dict, state: Optional[State] = None) -> str:
     """Pick a consistent female/male gender for a whole tag or mixed batch (respecting GENDER & streak cap)."""
     excl = pfilters.get("exclude") or set()
@@ -3563,6 +3567,7 @@ def order_posts(
     return sorted(posts, key=key, reverse=True)
 
 
+_LAST_REJECT_STATS: Dict[str, int] = {}          # reason -> count (plus "_fetched") of the most recent empty _pick_from
 _LAST_REJECTS: Dict[str, str] = {"text": ""}     # why the most recent _pick_from found nothing (for log lines)
 
 
@@ -3605,6 +3610,9 @@ def _pick_from(cfg: Config, hist: History, claimed: Set[int], posts: List[dict],
         source = str(post.get("_source") or "danbooru")
         log(f"[PICK] {label} -> post {shown_post_id(post)} via {source} ({dest.stat().st_size // 1024} KB)")
         return Picked(post, label, dest, ext, tag)
+    _LAST_REJECT_STATS.clear()
+    _LAST_REJECT_STATS.update(rej)
+    _LAST_REJECT_STATS["_fetched"] = len(posts)
     if rej:
         top = ", ".join(f"{k} {v}" for k, v in sorted(rej.items(), key=lambda kv: -kv[1]))
         _LAST_REJECTS["text"] = f"fetched {len(posts)}; rejected: {top}"
@@ -3716,6 +3724,7 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
             else:
                 search_tags = ["1girl"] if gender == "female" else (["1boy"] if gender == "male" else ["solo"])
             log(f"[INFO] this batch: {gender} profile '{prof_name}' ({len(search_tags)} tag query)")
+            gender_flipped = False
             for _ in range(max(4, cfg.count * 2)):
                 if len(picked) >= cfg.count or STOP.is_set():
                     break
@@ -3723,6 +3732,9 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                 ctag = qtag.split()[0]
                 lbl = pretty_name(ctag)
                 source_order = _source_fallback_order(active_sources) or ["danbooru"]
+                seen_posts = opposite = 0                  # across sources: how many posts, how many of the wrong gender
+                opp_keys = ("male_batch_has_female", "male_batch_not_male") if gender == "male" \
+                    else ("female_batch_has_male", "female_batch_not_female")
                 for source_index, source in enumerate(source_order):
                     try:
                         posts = fetch_source_posts(cfg, source, qtag, narrow=g_narrow)
@@ -3739,6 +3751,8 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                             batch_gender=gender,
                         )
                         if not item:
+                            seen_posts += int(_LAST_REJECT_STATS.get("_fetched", 0))
+                            opposite += sum(int(_LAST_REJECT_STATS.get(k, 0)) for k in opp_keys)
                             break
                         _apply_post_character_label(cfg, item, ctag)
                         reattribute_mascot(cfg, item)
@@ -3751,6 +3765,18 @@ def run_once(cfg: Config, hist: History, dry_run: bool = False, state: Optional[
                             + (_TRY_ANOTHER if source_index + 1 < len(source_order) else ""))
                     if source_index + 1 < len(source_order):
                         time.sleep(0.5)
+                # This tag is mostly the other gender (e.g. couples or girls under a "male" batch): with
+                # GENDER=random and nothing picked yet, switch the whole batch instead of failing every source.
+                if (not picked and not gender_flipped and cfg.gender == "random" and gender in ("female", "male")
+                        and seen_posts >= 20 and opposite * 2 >= seen_posts
+                        and not (pfilters.get("require") or set()) & _GENDER_TAGS):
+                    gender_flipped = True
+                    gender = "male" if gender == "female" else "female"
+                    g_narrow = "1girl" if gender == "female" else "1boy"
+                    log(f"[INFO] '{qtag}' is mostly the other gender ({opposite}/{seen_posts} posts); "
+                        f"switching this batch to {gender}")
+                    if state is not None:
+                        state.set("gender_streak", {"gender": gender, "count": 1})
                 time.sleep(1)
         else:
             all_chars = apply_gender_overrides(cfg, get_characters(cfg))
