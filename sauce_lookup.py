@@ -32,7 +32,7 @@ Environment variables:
     ADMIN_USER_ID       Comma-separated Telegram user IDs allowed to run /update, /backup, /restore
     BACKUP_GIST_ID      Optional private GitHub Gist ID for backup + auto-restore on wipe
     GITHUB_TOKEN        GitHub token with 'gist' scope (required when BACKUP_GIST_ID is set)
-    BACKUP_GIST_FILE    Filename inside the Gist (default: sauce_bot_backup.json)
+    SAUCE_BACKUP_GIST_FILE  Filename inside the Gist (default: sauce_bot_backup.json)
     BACKUP_INTERVAL_HOURS  Hours between auto-backups (default: 12; 0 = manual /backup only)
 """
 
@@ -86,6 +86,17 @@ def load_env_file(path: Path) -> None:
 
 
 load_env_file(Path(__file__).resolve().parent / ".env")
+
+
+def _env_float(name: str, default: float, minimum: float | None = None) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        value = default
+    if value != value or value in (float("inf"), float("-inf")):
+        value = default
+    return max(minimum, value) if minimum is not None else value
 
 
 def _env_optional_int(name: str) -> int | None:
@@ -190,10 +201,10 @@ TRACE_MOE_API_KEY = os.environ.get("TRACE_MOE_API_KEY", "").strip()
 DEFAULT_DBMASK = _env_optional_int("SAUCENAO_DBMASK")
 DEFAULT_DBMASKI = _env_optional_int("SAUCENAO_DBMASKI")
 DB_PATH = os.environ.get("SAUCE_DB_PATH") or "sauce_cache.db"
-MIN_SIMILARITY = float(os.environ.get("MIN_SIMILARITY", "70.0"))
-TRACE_MIN_SIM = float(os.environ.get("TRACE_MIN_SIM", "87.0"))
-MIN_REQ_INTERVAL = float(os.environ.get("MIN_REQ_INTERVAL", "2.5"))
-CACHE_TTL_SECONDS = int(float(os.environ.get("CACHE_TTL_DAYS", "30")) * 86400)
+MIN_SIMILARITY = _env_float("MIN_SIMILARITY", 70.0, 0.0)
+TRACE_MIN_SIM = _env_float("TRACE_MIN_SIM", 87.0, 0.0)
+MIN_REQ_INTERVAL = _env_float("MIN_REQ_INTERVAL", 2.5, 0.0)
+CACHE_TTL_SECONDS = int(_env_float("CACHE_TTL_DAYS", 30.0, 0.0) * 86400)
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API standard limit (20 MB)
 MAX_INLINE_BYTES = 10 * 1024 * 1024  # Keep inline URL fetches fast (<10s window)
 
@@ -206,7 +217,9 @@ SELF_UPDATE_SHA256 = os.environ.get("SELF_UPDATE_SHA256", "").strip().lower()
 
 BACKUP_GIST_ID = os.environ.get("BACKUP_GIST_ID", "").strip().rstrip("/").rsplit("/", 1)[-1]
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
-BACKUP_GIST_FILE = os.environ.get("BACKUP_GIST_FILE", "sauce_bot_backup.json").strip() or "sauce_bot_backup.json"
+BACKUP_GIST_FILE = (
+    os.environ.get("SAUCE_BACKUP_GIST_FILE", "").strip() or "sauce_bot_backup.json"
+)
 try:
     BACKUP_INTERVAL_HOURS = max(0.0, float(os.environ.get("BACKUP_INTERVAL_HOURS", "12").strip() or "12"))
 except ValueError:
@@ -487,7 +500,14 @@ class BotDatabase:
         counts = {"cache": 0, "keys": 0, "masks": 0, "chats": 0}
         with self._lock:
             for r in payload.get("search_cache") or []:
-                if not isinstance(r, dict) or float(r.get("created_at", 0)) < cutoff:
+                try:
+                    if not isinstance(r, dict) or float(r.get("created_at", 0)) < cutoff:
+                        continue
+                    if not isinstance(r.get("sha256"), str) or not isinstance(r.get("mode"), str) \
+                            or not isinstance(r.get("result_json"), str):
+                        continue
+                    json.loads(r["result_json"])
+                except (TypeError, ValueError):
                     continue
                 exists = self._conn.execute(
                     "SELECT 1 FROM search_cache WHERE sha256 = ? AND mode = ? LIMIT 1",
@@ -510,7 +530,7 @@ class BotDatabase:
                     )
                     counts["cache"] += 1
             for r in payload.get("user_masks") or []:
-                if isinstance(r, dict) and r.get("user_id") is not None:
+                if isinstance(r, dict) and isinstance(r.get("user_id"), (int, str)) and str(r["user_id"]).lstrip("-").isdigit():
                     self._conn.execute(
                         """
                         INSERT INTO user_masks (user_id, dbmask, dbmaski, updated_at)
@@ -521,7 +541,7 @@ class BotDatabase:
                     )
                     counts["masks"] += 1
             for r in payload.get("chat_settings") or []:
-                if isinstance(r, dict) and r.get("chat_id") is not None:
+                if isinstance(r, dict) and isinstance(r.get("chat_id"), (int, str)) and str(r["chat_id"]).lstrip("-").isdigit():
                     self._conn.execute(
                         """
                         INSERT INTO chat_settings (chat_id, nsfw_spoilers, updated_at)
@@ -738,7 +758,11 @@ def _read_bounded_gist_response(resp: Any, max_bytes: int, expected_host: str) -
         raise ValueError(f"Unexpected Gist redirect host: {final_url.hostname or 'unknown'}")
     declared = resp.headers.get("Content-Length")
     if declared:
-        if int(declared) > max_bytes:
+        try:
+            too_big = int(declared) > max_bytes
+        except ValueError:
+            too_big = False  # malformed header; the bounded read below still enforces the cap
+        if too_big:
             raise ValueError("Gist response exceeds size limit")
     raw = resp.read(max_bytes + 1)
     if len(raw) > max_bytes:
@@ -868,13 +892,21 @@ def http_json(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, json.loads(raw)
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                return 502, {"error": "Upstream returned a non-JSON response"}
+            if not isinstance(body, dict):
+                return 502, {"error": "Upstream returned an unexpected JSON shape"}
+            return resp.status, body
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         try:
             body = json.loads(raw)
         except Exception:
-            body = {"error": raw or str(exc)}
+            body = None
+        if not isinstance(body, dict):
+            body = {"error": (raw or str(exc))[:300]}
         return exc.code, body
 
 
@@ -1014,7 +1046,8 @@ def search_saucenao(
         pacer.backoff(api_key, 30.0)
         return {"engine": "saucenao", "error": "rate_limited", "matches": []}
     if status != 200:
-        msg = payload.get("header", {}).get("message") or payload.get("error") or f"HTTP {status}"
+        hdr = payload.get("header")
+        msg = (hdr.get("message") if isinstance(hdr, dict) else None) or payload.get("error") or f"HTTP {status}"
         return {"engine": "saucenao", "error": str(msg), "matches": []}
 
     header = payload.get("header", {}) or {}
@@ -1037,8 +1070,12 @@ def search_saucenao(
 
     parsed_matches: list[dict[str, Any]] = []
     for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
         h = item.get("header") or {}
         d = item.get("data") or {}
+        if not isinstance(h, dict) or not isinstance(d, dict):
+            continue
         try:
             sim = float(h.get("similarity", 0.0))
         except (TypeError, ValueError):
@@ -1114,6 +1151,8 @@ def search_tracemoe(image_bytes: bytes, timeout: int = 35) -> dict[str, Any]:
         headers=headers,
         timeout=timeout,
     )
+    if status == 429:
+        return {"engine": "tracemoe", "error": "rate_limited", "matches": []}
     if status != 200 or payload.get("error"):
         return {
             "engine": "tracemoe",
@@ -1123,7 +1162,12 @@ def search_tracemoe(image_bytes: bytes, timeout: int = 35) -> dict[str, Any]:
 
     matches: list[dict[str, Any]] = []
     for item in (payload.get("result") or [])[:3]:
-        sim_pct = float(item.get("similarity", 0.0)) * 100.0
+        if not isinstance(item, dict):
+            continue
+        try:
+            sim_pct = float(item.get("similarity", 0.0)) * 100.0
+        except (TypeError, ValueError):
+            continue
         anilist = item.get("anilist")
         title = ""
         anilist_url = ""
@@ -1143,8 +1187,11 @@ def search_tracemoe(image_bytes: bytes, timeout: int = 35) -> dict[str, Any]:
         elif anilist:
             anilist_url = f"https://anilist.co/anime/{anilist}"
 
-        ts_from = float(item.get("from", 0.0))
-        mins, secs = divmod(int(ts_from), 60)
+        try:
+            ts_from = max(0.0, float(item.get("from", 0.0)))
+            mins, secs = divmod(int(ts_from), 60)
+        except (TypeError, ValueError, OverflowError):
+            ts_from, mins, secs = 0.0, 0, 0
         hrs, mins = divmod(mins, 60)
         ts_str = f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs else f"{mins:02d}:{secs:02d}"
 
@@ -1167,6 +1214,13 @@ def search_tracemoe(image_bytes: bytes, timeout: int = 35) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Message Formatting (with optional <tg-spoiler> for NSFW results)
 # ---------------------------------------------------------------------------
+
+
+def _is_http_url(url: Any) -> bool:
+    if not isinstance(url, str) or len(url) > 2000:
+        return False
+    parts = urllib.parse.urlsplit(url)
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 def _url_label(url: str) -> str:
@@ -1225,9 +1279,9 @@ def format_result_message(
             lines.append(
                 f"<b>Episode:</b> {html.escape(top['episode'])} at <code>{html.escape(top['timestamp'])}</code>"
             )
-            if top["urls"]:
+            if any(_is_http_url(u) for u in top["urls"]):
                 buttons.append(
-                    [{"text": _url_label(u), "url": u} for u in top["urls"][:2]]
+                    [{"text": _url_label(u), "url": u} for u in top["urls"] if _is_http_url(u)][:2]
                 )
         else:
             best = f" (best: {top['similarity']:.1f}%)" if top else ""
@@ -1269,7 +1323,7 @@ def format_result_message(
             row: list[dict[str, str]] = []
             for m in confident[:3]:
                 for u in m["urls"]:
-                    if u not in seen_urls:
+                    if _is_http_url(u) and u not in seen_urls:
                         seen_urls.add(u)
                         row.append({"text": _url_label(u), "url": u})
                         if len(row) == 2:
