@@ -243,6 +243,7 @@ If the host does not allow custom arguments, set `RUN_MODE=loop` and launch the 
 
 - `universal_danbooru_bot.py` — the main bot, scheduler, admin dashboard, and publisher.
 - `sauce_lookup.py` — the optional SauceNAO/trace.moe search engine and cache.
+- `tests/test_sauce_lookup.py` — unit tests for the reverse-search module (`python3 -m unittest discover -s tests`).
 - `.env.example` — full configuration template with defaults and explanations.
 - `.gitignore` — excludes secrets, runtime state, and temporary files.
 

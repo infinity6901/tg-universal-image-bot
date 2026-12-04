@@ -844,6 +844,8 @@ class GlobalPacer:
     def wait_turn(self, max_wait: float | None = None, key: str = "") -> bool:
         with self._lock:
             now = time.monotonic()
+            if len(self._key_until) > 256:  # drop expired entries so the dict can't grow unbounded
+                self._key_until = {k: t for k, t in self._key_until.items() if t > now}
             # A throttled key is refused at once, so other keys are not delayed.
             if self._key_until.get(key, 0.0) > now:
                 return False
@@ -1133,8 +1135,16 @@ def search_saucenao(
     }
 
 
+_TRACE_LOCK = threading.Lock()
+_trace_blocked_until = 0.0
+
+
 def search_tracemoe(image_bytes: bytes, timeout: int = 35) -> dict[str, Any]:
     """Upload raw image bytes to trace.moe API with AniList info and border cropping."""
+    global _trace_blocked_until
+    with _TRACE_LOCK:
+        if _trace_blocked_until > time.monotonic():
+            return {"engine": "tracemoe", "error": "rate_limited", "matches": []}
     body, content_type = build_multipart_body(
         "image", "frame.jpg", "application/octet-stream", image_bytes
     )
@@ -1152,6 +1162,8 @@ def search_tracemoe(image_bytes: bytes, timeout: int = 35) -> dict[str, Any]:
         timeout=timeout,
     )
     if status == 429:
+        with _TRACE_LOCK:
+            _trace_blocked_until = time.monotonic() + 30.0
         return {"engine": "tracemoe", "error": "rate_limited", "matches": []}
     if status != 200 or payload.get("error"):
         return {
@@ -1959,10 +1971,14 @@ class TelegramBot:
 
         if cmd == "/setkey":
             if chat_type != "private":
+                try:  # remove any pasted key from the group, if the bot is allowed to
+                    self.api("deleteMessage", {"chat_id": chat_id, "message_id": msg_id}, timeout=10)
+                except Exception:
+                    pass
                 self.send_message(
                     chat_id,
-                    "For privacy, send <code>/setkey</code> in a private DM—and delete your group message.",
-                    reply_to=msg_id,
+                    "For privacy, send <code>/setkey</code> in a private DM. I tried to delete your message; if your key is still visible, delete it and regenerate the key.",
+                    reply_to=None,
                 )
                 return
             if not args or len(args[0]) < 16:
