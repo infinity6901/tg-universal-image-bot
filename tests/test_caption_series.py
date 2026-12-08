@@ -10,7 +10,7 @@ os.environ.setdefault("TELEGRAM_CHAT_ID", "-1")
 os.environ["DATA_DIR"] = tempfile.mkdtemp()
 
 _root = Path(__file__).resolve().parent.parent
-_name = next(n for n in ("danbooru_tg_bot", "universal_danbooru_bot") if (_root / (n + ".py")).exists())
+_name = next(n for n in ("universal_danbooru_bot", "universal_danbooru_bot") if (_root / (n + ".py")).exists())
 bot = __import__(_name)
 
 SERIES = ["dandadan", "kusuriya_no_hitorigoto", "yofukashi_no_uta"]

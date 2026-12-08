@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 _root = Path(__file__).resolve().parent.parent
-_script = next(p for p in ("danbooru_tg_bot.py", "universal_danbooru_bot.py") if (_root / p).exists())
+_script = next(p for p in ("universal_danbooru_bot.py", "universal_danbooru_bot.py") if (_root / p).exists())
 _spec = importlib.util.spec_from_file_location("botmod", _root / _script)
 bot = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bot)
